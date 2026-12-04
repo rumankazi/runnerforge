@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.30.3](https://github.com/rumankazi/runnerforge/compare/orchestrator-v0.30.2...orchestrator-v0.30.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** lock file maintenance ([#427](https://github.com/rumankazi/runnerforge/issues/427)) ([adae279](https://github.com/rumankazi/runnerforge/commit/adae2795e6e42e32a2b0517248e1c46b50851fc6))
+* **deps:** update uv to v0.13.10 ([#425](https://github.com/rumankazi/runnerforge/issues/425)) ([09c042a](https://github.com/rumankazi/runnerforge/commit/09c042a80ddbc236e915311c10a4533018cdb0a6))
+* **deps:** update uv to v0.13.13 ([#428](https://github.com/rumankazi/runnerforge/issues/428)) ([9afc537](https://github.com/rumankazi/runnerforge/commit/9afc5379e00cd89b6e2e66948787f9f97699f16d))
+
 ## [0.30.2](https://github.com/rumankazi/runnerforge/compare/orchestrator-v0.30.1...orchestrator-v0.30.2) (2026-11-24)
 
 
