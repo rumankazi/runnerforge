@@ -17,6 +17,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: suzuki-shunsuke/tfaction@e892f1d582adb0c401caee0e768c9bd7b063e86e # v2.3.4
+      - uses: suzuki-shunsuke/tfaction@81c3735929f035f43afc9b8006183e9f5187aaad # v2.4.0
         with:
           action: create-drift-issues
