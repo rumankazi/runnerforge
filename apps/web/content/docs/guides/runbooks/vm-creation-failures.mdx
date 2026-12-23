@@ -44,7 +44,7 @@ gcloud compute operations describe <op_name> --zone=europe-west4-a --project=run
 
 | Pattern | Likely cause |
 |---|---|
-| Quota errors | Regional quota hit. `quotas.tf` holds the capacity notes: `SSD_TOTAL_GB` at 1500 GB is the binding limit, about 30 concurrent runners with 50 GB data disks. See [GCP Quota Management](/docs/guides/gcp-quota-management). |
+| Quota errors | A quota is full; `error_message` names it. The first one hit is `CPUS_ALL_REGIONS`: 32 vCPUs across the project, so 16 `small` runners. See [GCP Quota Management](/docs/guides/gcp-quota-management). |
 | Only `spot` = `true` fails, with a resource-availability error | No Spot capacity for that machine type in `europe-west4-a`. |
 | Machine type errors | A literal machine type GCE doesn't offer. Normally the policy rejects these first, unless the machine-types cache is degraded (`Failed to load machine types cache - validation in degraded mode` at startup). |
 | Image errors | The runner image or family can't be read. Check for `Runner image resolve failed` at orchestrator startup. |
@@ -60,14 +60,16 @@ minute by outcome", and Spot & Policy, "VM creation rate by spot".
 </Callout>
 
 - **Quota:** raise `preferred_value` in `infra/terraform/quotas.tf` through a PR, then apply via
-  `deploy-infra.yaml`.
+  `deploy-infra.yaml`. `CPUS_ALL_REGIONS` has no entry there yet; add one.
 - **Spot capacity:** temporary. Users can drop `spot` from `runs-on` for urgent jobs.
 - **Bad image:** roll back with **Deploy Runner Image** (`deploy-runner-image.yaml`), `action=rollback`,
   `target=<bad image name>`. It deprecates that image so the family points at the next-newest one. Running
   orchestrator instances switch to it at their next reconcile run, within about 5 minutes; until then they
   keep creating VMs from the bad image. A failed lookup keeps the current image.
-- **Stuck jobs:** after the cause is fixed, redeliver the jobs' `queued` deliveries from the GitHub App's Recent
-  Deliveries, or ask users to re-run them. A redelivery creates a VM.
+- **Stuck jobs:** once the cause is fixed, wait for the reconciler (every 5 minutes; it pauses for 10 after a quota
+  error). It starts a new VM for each job still queued, up to 2 per job, and logs `Reconcile started job`. Don't
+  redeliver the job's `queued` delivery while it can still do that: the redelivery makes a second VM. If a job is
+  still queued with no VM after that, cancel it and re-run it.
 
 ## Escalate
 

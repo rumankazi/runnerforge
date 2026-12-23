@@ -60,19 +60,20 @@ Runner VMs have no external IP address. They reach the internet through one Clou
 
 ## Shared capacity
 
-All runners for all users run in one Google Cloud project and share its regional quotas for
-`europe-west4`. The numbers below are the ones recorded in `infra/terraform/quotas.tf` (checked
-2026-06-12):
+All runners for all users run in one Google Cloud project and share its quotas. The first number below
+is the limit Compute Engine reported when it refused VMs on 2026-12-23. The others are for `europe-west4`,
+as recorded in `infra/terraform/quotas.tf` (checked 2026-06-12):
 
-- `SSD_TOTAL_GB`: 1500 GB requested. At 50 GB of work disk per runner that's about **30 concurrent
-  runners in total**. It's the first limit hit for `small` and `medium`.
-- `N2_CPUS`: Google's default of 200 vCPUs, shared by every `n2-*` runner. On its own it allows
-  about 25 `large` (8 vCPUs) or 12 `xlarge` (16 vCPUs) at a time, which is hit before the disk limit.
+- `CPUS_ALL_REGIONS`: 32 vCPUs across the whole project. That's **16 `small` runners in total**, or fewer
+  larger ones, and it's the first limit hit.
+- `SSD_TOTAL_GB`: 1500 GB requested. At 50 GB of work disk per runner that's about 30 concurrent
+  runners.
+- `N2_CPUS`: Google's default of 200 vCPUs, shared by every `n2-*` runner.
 - Other machine families have small default CPU quotas, such as 24 vCPUs for E2 and 16 for N2D.
 
 When a quota is exhausted, Compute Engine refuses the VM and your job stays queued with no runner.
-For an installation with limits, the reconciler tries again on a later run, a limited number of times
-per job. Otherwise RunnerForge doesn't retry the creation; re-run the job later.
+The reconciler, which runs every 5 minutes, tries again on a later run, a limited number of times per job.
+If the job is still queued after that, cancel it and re-run it.
 
 ## Per-installation limits
 

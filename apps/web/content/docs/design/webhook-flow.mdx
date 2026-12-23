@@ -236,7 +236,7 @@ those of installations GitHub cut off, and orphans. Each run:
 | 404, or the App installation is gone | Records `conclusion: gone` and closes the record. |
 | `in_progress` | Records the runner if missing. |
 | Still queued, and its own VM exists and isn't running another job | Records `vm: success` if the watcher never did. |
-| Still queued, own VM gone (or running another job), no other VM can take it | Records `preempted: before_pickup` if the audit log names its VM, otherwise `vm: missing`. The dashboard shows it as stuck. If the audit log can't answer, it records nothing and asks again next time. A limited tenant's job with reconciler starts left waits for the capacity pass instead. |
+| Still queued, own VM gone (or running another job), no other VM can take it | Records `preempted: before_pickup` if the audit log names its VM, otherwise `vm: missing`. The dashboard shows it as stuck. If the audit log can't answer, it records nothing and asks again next time. With `ADMISSION=registry`, an admitted installation's job with reconciler starts left waits for the capacity pass instead. |
 | Still queued, another VM could take it | Waits. A VM can take it if it's for the same repository, isn't running another job, and its labels cover the job's. |
 
 Every record it doesn't close is checked again after a backoff: 5 min, 15 min, 1 h, then every 6 h. Rejected,
@@ -312,7 +312,7 @@ check and the deregistration is lost with the VM.
 ### Capacity pass
 
 With `ADMISSION=registry` ([ADR-019](/docs/design/decisions#tenant-registry-install-to-register-admin-approval-per-installation-limits)),
-the reconciler starts VMs for jobs waiting under an installation's limit. GitHub gives a queued job to any idle
+the reconciler starts VMs for jobs waiting under an installation's limit, and for jobs left without a VM. GitHub gives a queued job to any idle
 runner with matching labels, so it works from free slots, not from decision kinds.
 
 - **Installations:** every one approved at least once, plus the allow-list. One that's no longer admitted gets its
@@ -322,9 +322,8 @@ runner with matching labels, so it works from free slots, not from decision kind
 - **Free slots:** `max_concurrent_vms` minus the installation's PROVISIONING, STAGING or RUNNING VMs, counted live,
   leaving out the VMs the orphan cleanup just deleted.
   Unlimited installations (limits lifted, or allow-listed) are bounded only by the run's cap.
-- **Waiting jobs**, oldest first from that installation's open records (up to 100): deferred jobs; and, for a
-  limited installation, jobs whose VM is gone, dead or running another job (not within 3 minutes of their
-  decision). Not jobs queued over 23.5 h, nor ones with 2 reconciler starts already.
+- **Waiting jobs**, oldest first from that installation's open records (up to 100): deferred jobs; and
+  jobs whose VM is gone, dead or running another job (not within 3 minutes of their decision). Not jobs queued over 23.5 h, nor ones with 2 reconciler starts already.
 - **Each one:** it asks GitHub for the job. One that's no longer queued gets its fact and is left. A VM of the same
   installation and repository that is up, not on a job, under 15 minutes old and has covering labels can still
   take it, so it waits; each such VM excuses one job. A job its limits now reject is marked `rejected`
