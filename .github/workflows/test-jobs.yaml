@@ -12,6 +12,12 @@ on:
   push:
     branches: [main]
 
+# One run at a time per branch: each run boots 3 VMs, and a burst of merges
+# (24 VMs on 2026-12-23) fills the project's 32 vCPU quota, which every other
+# runner shares. GitHub keeps only the newest waiting run and cancels the rest.
+concurrency:
+  group: test-jobs-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions: {}
 
