@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/rumankazi/runnerforge/compare/runner-image-v0.5.0...runner-image-v0.6.0) (2026-12-23)
+
+
+### Features
+
+* **deps:** update dependency actions/runner to v2.339.1 ([#432](https://github.com/rumankazi/runnerforge/issues/432)) ([b24cf69](https://github.com/rumankazi/runnerforge/commit/b24cf69dd4d81d136894e03ff7e088ffb9f995c4))
+
 ## [0.5.0](https://github.com/rumankazi/runnerforge/compare/runner-image-v0.4.2...runner-image-v0.5.0) (2026-11-24)
 
 
