@@ -498,14 +498,50 @@ async def test_jobs_that_are_not_waiting(world, rec):
     world.job.assert_not_awaited()
 
 
-async def test_an_unlimited_installations_lost_vm_is_left_to_the_batch(world):
-    """Unlimited tenants keep 'mark stuck' (owner decision, 3b scope)."""
+@pytest.mark.parametrize("admission", [UNLIMITED, ALLOWLISTED])
+async def test_an_unlimited_installations_displaced_job_gets_a_new_vm(
+    world, monkeypatch, admission
+):
+    """2026-12-23: a quota refusal left one run short of VMs, it took the next
+    run's, and that run's jobs waited with none."""
+    monkeypatch.setattr(reconcile, "ALLOWED_INSTALLATION_IDS", frozenset({IID}))
+    world.admission[IID] = admission
+    key, rec = _submitted(1)
+    world.store.by_installation[IID] = [(key, rec)]
+    world.store.due = [(key, rec)]
+
+    result = await run_reconcile(NOW)
+
+    assert (result.started, result.stuck) == (1, 0)
+    assert _spec(world).vm_name == "runnerforge-100-1-1-r1"
+    world.preempted.assert_not_awaited()
+
+
+async def test_an_unlimited_job_the_pass_didnt_start_yet_is_not_stuck(
+    world, monkeypatch
+):
+    """The run's starts are used up; a later run can still start it."""
+    monkeypatch.setattr(reconcile, "MAX_STARTS_PER_RUN", 0)
     world.admission[IID] = UNLIMITED
+    key, rec = _submitted(1)
+    world.store.by_installation[IID] = [(key, rec)]
+    world.store.due = [(key, rec)]
+
+    result = await run_reconcile(NOW)
+
+    assert (result.checked, result.started, result.stuck) == (1, 0, 0)
+    world.preempted.assert_not_awaited()
+
+
+async def test_a_lost_vm_of_an_installation_no_longer_admitted_is_left_alone(world):
+    """Not started, and not marked rejected: only its deferred jobs are."""
+    world.admission[IID] = Admission(False, "suspended", record=True)
     world.store.by_installation[IID] = [_submitted(1)]
 
     result = await run_reconcile(NOW)
 
     assert result.started == 0
+    assert world.store.patches == []
 
 
 # --- claims, failures, budgets ---
@@ -844,12 +880,11 @@ async def test_a_late_watcher_of_an_earlier_start_is_not_a_refund(world):
 @pytest.mark.parametrize(
     ("admission", "decision"),
     [
-        (UNLIMITED, {"kind": "vm_submitted"}),
         (Admission(False, "suspended", record=True), {"kind": "vm_submitted"}),
         (LIMITED, {"kind": "already_exists"}),
         (LIMITED, None),
     ],
-    ids=["unlimited", "not-admitted", "already-exists", "no-decision"],
+    ids=["not-admitted", "already-exists", "no-decision"],
 )
 async def test_the_batch_marks_jobs_the_pass_wont_start_stuck(
     world, admission, decision

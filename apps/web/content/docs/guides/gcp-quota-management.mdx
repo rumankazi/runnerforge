@@ -115,13 +115,14 @@ quotaConfig:
 
 ## Quotas that bind RunnerForge
 
-The size labels map to `n2-standard-*` machine types (`machine_policy.py`: `small`=2, `medium`=4 (the default), `large`=8, `xlarge`=16 vCPUs). A literal machine-type label, such as `e2-standard-4`, uses that family's CPU quota instead. Each VM gets a 50 GB `pd-balanced` data disk, which counts against SSD quota, and a 10 GB boot disk with no disk type set (`compute_client.py`). Values below are for `europe-west4`, from the capacity notes in `quotas.tf` (checked 2026-06-12, not live).
+The size labels map to `n2-standard-*` machine types (`machine_policy.py`: `small`=2, `medium`=4 (the default), `large`=8, `xlarge`=16 vCPUs). A literal machine-type label, such as `e2-standard-4`, uses that family's CPU quota instead. Each VM gets a 50 GB `pd-balanced` data disk, which counts against SSD quota, and a 10 GB boot disk with no disk type set (`compute_client.py`). `CPUS_ALL_REGIONS` is project-wide, and its value is the one GCE reported when it refused VMs on 2026-12-23. The other values are for `europe-west4`, from the capacity notes in `quotas.tf` (checked 2026-06-12, not live).
 
 | Quota | Value | Source | What it gates |
 |---|---|---|---|
+| `CPUS_ALL_REGIONS` | 32 | Not in `quotas.tf` | vCPUs of every VM in the project, on-demand and Spot. **The binding limit for every `n2` size**: 16 `small`, 8 `medium`, 4 `large` or 2 `xlarge` at once |
 | `INSTANCES-per-project-region` | 200 | Requested, in `quotas.tf` | Concurrent VMs |
-| `SSD-TOTAL-GB-per-project-region` | 1500 | Requested, in `quotas.tf` | Total SSD-backed disk: 30 concurrent runners at 50 GB of data disk each. **The binding limit for `small` and `medium`** |
-| `N2_CPUS` | 200 | GCP default | N2 vCPUs, for both on-demand and Spot VMs. **Binds before SSD for `large`** (25 concurrent) **and `xlarge`** (12 concurrent) |
+| `SSD-TOTAL-GB-per-project-region` | 1500 | Requested, in `quotas.tf` | Total SSD-backed disk: 30 concurrent runners at 50 GB of data disk each |
+| `N2_CPUS` | 200 | GCP default | N2 vCPUs, for both on-demand and Spot VMs |
 | `E2_CPUS` | 24 | GCP default | E2 vCPUs, used by literal `e2-*` labels. Too small to be the default runner family |
 | `CPUS` | 200 | GCP default | N1 only in modern regions; doesn't gate E2 or N2 |
 | `N2D_CPUS` | 16 | GCP default | N2D vCPUs, used by literal `n2d-*` labels |
@@ -134,8 +135,8 @@ Runner VMs have no external IP (egress goes through Cloud NAT, `network.tf`), so
 
 ## When to bump what (RunnerForge-specific guidance)
 
-- **More concurrent `small` or `medium` runners**: raise `SSD-TOTAL-GB` first; it binds at 30 VMs. Then check `N2_CPUS` (200) and `INSTANCES` (200) against the new ceiling: 30 `medium` runners already use 120 of the 200 N2 vCPUs.
-- **Heavy use of `large` or `xlarge`**: `N2_CPUS` binds first (8 or 16 vCPUs each). Raise it alongside `SSD-TOTAL-GB`.
+- **More concurrent `small` or `medium` runners**: raise `CPUS_ALL_REGIONS` first; it binds at 16 `small` or 8 `medium`. Next is `SSD-TOTAL-GB`, at 30 VMs. Then check `N2_CPUS` (200) and `INSTANCES` (200) against the new ceiling: 30 `medium` runners already use 120 of the 200 N2 vCPUs.
+- **Heavy use of `large` or `xlarge`**: `CPUS_ALL_REGIONS` binds first here too, at 4 `large` or 2 `xlarge`. After that it's `N2_CPUS` (8 or 16 vCPUs each); raise it alongside `SSD-TOTAL-GB`.
 - **Adopting another machine family**: raise that family's CPU quota (for example `N2D_CPUS`), for on-demand and Spot alike.
 
 ## Console route (fallback)
@@ -152,7 +153,7 @@ The Console uses the same Cloud Quotas backend, so approval timing is identical.
 
 ## Quota adjuster (auto-bump on usage trends)
 
-GCP offers a quota adjuster that watches usage and requests increases before you hit a ceiling; see the [quota adjuster docs](https://cloud.google.com/docs/quotas/quota-adjuster). It isn't enabled or managed in Terraform today. Worth considering for `INSTANCES`, `SSD-TOTAL-GB` and `N2_CPUS` if usage starts trending upward. It avoids the "burst → blocked → request → wait" loop.
+GCP offers a quota adjuster that watches usage and requests increases before you hit a ceiling; see the [quota adjuster docs](https://cloud.google.com/docs/quotas/quota-adjuster). It isn't enabled or managed in Terraform today. Worth considering for `CPUS_ALL_REGIONS`, `INSTANCES`, `SSD-TOTAL-GB` and `N2_CPUS` if usage starts trending upward. It avoids the "burst → blocked → request → wait" loop.
 
 ## See also
 

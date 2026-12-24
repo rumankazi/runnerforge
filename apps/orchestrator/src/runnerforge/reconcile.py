@@ -15,8 +15,8 @@ longer lists, or lists as idle with no job they could take. It then deletes
 VMs left TERMINATED and repairs the slot ledger against the listing (ADR-020
 step 5). With
 ADMISSION=registry, it then starts VMs for jobs waiting under an
-installation's limit (ADR-019, the capacity pass). Last, it checks due
-records.
+installation's limit, and for jobs left without a VM (ADR-019, the capacity
+pass). Last, it checks due records.
 """
 
 import asyncio
@@ -529,8 +529,7 @@ async def _reconcile_one(
     # Its own VM is gone, or GitHub gave it another job (ephemeral runners
     # take one job each), so only another VM can still take this one.
     if int(installation_id) in managed and _pass_may_restart(rec, now):
-        # The capacity pass can still start it under its installation's
-        # limit (ADR-019): waiting, not stuck.
+        # The capacity pass can still start it (ADR-019): waiting, not stuck.
         await _reschedule(store, key, rec, now)
         return
     if not _already_stuck(rec) and not _spare_runner(rec, repo, vms, busy_runners):
@@ -723,12 +722,12 @@ async def _capacity_pass(
     deleted: set[str],
 ) -> tuple[set[int], set[str]]:
     """Start VMs for jobs waiting under an installation's limit: deferred
-    jobs, and a limited installation's jobs whose VM another job took or
-    GCE never made. GitHub gives a queued job to any idle runner with
-    matching labels, so this works from free slots, not decision kinds.
+    jobs, and jobs whose VM another job took or GCE never made. GitHub gives
+    a queued job to any idle runner with matching labels, so this works from
+    free slots, not decision kinds.
 
-    Returns the admitted, limited installations (the batch leaves their
-    stuck verdicts to this pass) and the records it started."""
+    Returns the admitted installations (the batch leaves their stuck
+    verdicts to this pass) and the records it started."""
     run = _Pass(
         store,
         now,
@@ -751,7 +750,7 @@ async def _capacity_pass(
             # back stuck verdicts meanwhile.
             managed.add(iid)
             continue
-        if admission.admitted and admission.limits is not None:
+        if admission.admitted:
             managed.add(iid)
         queue = await _queue(run, iid, admission)
         if queue is not None:
@@ -873,7 +872,7 @@ def _waiting(
     vms: dict[str, VmInfo],
     busy: set[str],
 ) -> bool:
-    """A job the pass may start: deferred; or, for a limited installation,
+    """A job the pass may start: deferred; or, for an admitted installation,
     one whose VM another job took or GCE never made."""
     if isinstance(rec.get("in_progress"), dict) or isinstance(
         rec.get("completed"), dict
@@ -887,7 +886,7 @@ def _waiting(
     decision = _decision(rec)
     if decision.get("kind") == "deferred":
         return True
-    if decision.get("kind") != "vm_submitted" or admission.limits is None:
+    if decision.get("kind") != "vm_submitted" or not admission.admitted:
         return False
     at = decision.get("at")
     if isinstance(at, datetime) and now - at < START_GRACE:
