@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/rumankazi/runnerforge/compare/orchestrator-v0.31.1...orchestrator-v0.32.0) (2026-12-24)
+
+
+### Features
+
+* **orchestrator:** enforce runner limits with the slot ledger ([#452](https://github.com/rumankazi/runnerforge/issues/452)) ([61aa479](https://github.com/rumankazi/runnerforge/commit/61aa4795b1c1607d30f0be35eb2a66b6191125bf))
+
 ## [0.31.1](https://github.com/rumankazi/runnerforge/compare/orchestrator-v0.31.0...orchestrator-v0.31.1) (2026-12-24)
 
 
