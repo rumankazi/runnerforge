@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/rumankazi/runnerforge/compare/runner-image-v0.6.0...runner-image-v0.7.0) (2026-12-24)
+
+
+### Features
+
+* **runner-image:** build on Ubuntu 24.04 so setup-python works ([#455](https://github.com/rumankazi/runnerforge/issues/455)) ([a8e8a63](https://github.com/rumankazi/runnerforge/commit/a8e8a63970f1bc1e3dd471cb301a63d8e3461e9d))
+
 ## [0.6.0](https://github.com/rumankazi/runnerforge/compare/runner-image-v0.5.0...runner-image-v0.6.0) (2026-12-23)
 
 
