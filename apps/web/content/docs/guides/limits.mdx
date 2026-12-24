@@ -11,7 +11,7 @@ also has its own limits, which are tighter than some of the values below; see
 
 | Limit | Value | Source |
 |---|---|---|
-| OS and architecture | Linux x64 only (Debian 12) | `infra/packer/` |
+| OS and architecture | Linux x64 only (Ubuntu 24.04) | `infra/packer/` |
 | Location | One zone: `europe-west4-a` | `GCP_ZONE` in `infra/terraform/cloud_run.tf` |
 | Max VM runtime | 6 hours 15 minutes, then the VM is deleted (1 hour 15 minutes under the beta defaults) | `MAX_VM_RUN_DURATION` in `compute_client.py`, your installation's limits |
 | Boot disk | 10 GB | `compute_client.py` |

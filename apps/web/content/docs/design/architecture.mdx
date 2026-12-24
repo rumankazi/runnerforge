@@ -111,7 +111,7 @@ disk, reads the metadata, and registers the runner under the VM's own name. That
 
 ### Runner image
 
-Packer (`infra/packer/`) builds on Debian 12. It bakes in the GitHub Actions runner (version pinned in
+Packer (`infra/packer/`) builds on Ubuntu 24.04. It bakes in the GitHub Actions runner (version pinned in
 `infra/packer/scripts/install-runner.sh`), its dependencies, Docker, and the Cloud Ops Agent.
 `deploy-runner-image.yaml` builds the image, smoke-tests it on a real VM, and promotes it into the `runnerforge-runner` image
 family. It then deprecates

@@ -38,8 +38,8 @@ variable "tag" {
 source "googlecompute" "runnerforge_runner" {
   project_id = var.project_id
   service_account_email = var.build_vm_sa
-  source_image_family = "debian-12"   # base we start FROM
-  source_image_project_id = ["debian-cloud"]  # where the base lives
+  source_image_family = "ubuntu-2404-lts-amd64"   # base we start FROM
+  source_image_project_id = ["ubuntu-os-cloud"]  # where the base lives
   zone = var.zone
   machine_type = "e2-medium"  # temp build VM size (small=cheap)
   ssh_username = "packer" # SSH user Packer uses during build

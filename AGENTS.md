@@ -54,7 +54,7 @@ apps/orchestrator/tests/  unit/ (mocked), integration/ (TestClient + respx), fix
 apps/web/            Next.js App Router; docs in content/docs/ (design, ADRs, runbooks)
 infra/terraform/     control-project root module, GCS backend (bucket runnerforge-terraform-state); driven by tfaction
 infra/terraform-pool/ tenant VM pool project runnerforge-pool (ADR-020): network, firewall, NAT; own state (prefix pool) and tfaction target
-infra/packer/        runner VM image (Debian 12) — own release stream
+infra/packer/        runner VM image (Ubuntu 24.04) — own release stream
 infra/policies/      OPA rego policies + *_test.rego, applied to terraform plans in CI
 .github/workflows/   qualify.yaml = PR gate (path-filtered → _qualify-{orchestrator,web,infra}.yaml + gate)
 ```

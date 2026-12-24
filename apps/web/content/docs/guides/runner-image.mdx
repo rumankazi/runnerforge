@@ -10,14 +10,14 @@ It's a small base, not a copy of GitHub's hosted `ubuntu-latest` image.
 
 | Component | Version / detail | Source |
 |---|---|---|
-| OS | Debian 12, from the `debian-12` image family | `runner-image.pkr.hcl` |
-| GitHub Actions runner | `2.338.2`, linux-x64 | `RUNNER_VERSION` in `scripts/install-runner.sh` |
+| OS | Ubuntu 24.04 LTS, from the `ubuntu-2404-lts-amd64` image family | `runner-image.pkr.hcl` |
+| GitHub Actions runner | Version pinned at build time, linux-x64 | `RUNNER_VERSION` in `scripts/install-runner.sh` |
 | Docker Engine | Installed with Docker's `get.docker.com` script at build time | `scripts/install-runner.sh` |
 | Google Cloud Ops Agent | Ships VM logs to Cloud Logging for the maintainer | `scripts/install-runner.sh` |
 | Runner packages | `git`, `curl`, `ca-certificates`, `libicu-dev`, plus the runner's own dependencies | `scripts/install-runner.sh` |
-| Libraries and tools for jobs | `libatomic1`, `unzip`, `zstd`, `xz-utils`, `bzip2`, `jq`, `python3` (3.11) with `python3-venv`, `build-essential` (gcc, g++, make), `git-lfs`, `openssh-client`, `gnupg` | `scripts/install-runner.sh`, step 2b |
+| Libraries and tools for jobs | `libatomic1`, `unzip`, `zstd`, `xz-utils`, `bzip2`, `jq`, `python3` (3.12) with `python3-venv`, `build-essential` (gcc, g++, make), `git-lfs`, `openssh-client`, `gnupg` | `scripts/install-runner.sh`, step 2b |
 
-The current image release is `0.4.2` (see `infra/packer/CHANGELOG.md`).
+See `infra/packer/CHANGELOG.md` for the current image release.
 
 Jobs run as the unprivileged `runner` user:
 
@@ -31,8 +31,11 @@ Jobs run as the unprivileged `runner` user:
   for official Node builds, `unzip` for actions that unpack `.zip` releases, `zstd` for
   `actions/cache`), and a C compiler for native modules. The image smoke test checks each of them
   and starts the official Node build as `runner` before an image is promoted.
-- **Python packages go in a virtual environment.** Debian's system Python is marked externally
-  managed, so `pip install` outside a venv fails. Use `python3 -m venv`, or a tool such as uv.
+- **Python packages go in a virtual environment.** Ubuntu's system Python is marked externally
+  managed, so `pip install` outside a venv fails. Use `python3 -m venv`, a tool such as uv, or
+  `actions/setup-python`, which brings its own Python.
+- **Browser sandboxes work.** Unprivileged user namespaces are allowed, so Chrome and Playwright
+  can start with their sandbox on.
 
 ## One VM, one job
 
@@ -52,15 +55,16 @@ The VM is deleted when GitHub reports the job as completed, or at the
 The image is its own release stream (`runner-image` in release-please). Renovate opens PRs for new
 runner versions. Releasing a version runs `.github/workflows/deploy-runner-image.yaml`:
 
-1. **Build.** Packer boots a temporary VM from Debian 12, runs `install-runner.sh`, and saves a
+1. **Build.** Packer boots a temporary VM from Ubuntu 24.04, runs `install-runner.sh`, and saves a
    candidate image.
 2. **Smoke test.** A VM boots from the candidate
    (`.github/workflows/scripts/smoke-test.sh`). The test checks that the runner's `run.sh` and
    `config.sh` are present and that `config.sh --help` runs as `runner`; that every package,
    shared library and command from the list above is there; that `docker compose`, `git lfs`, a
    Python venv with pip and the C compiler work as `runner`; and that the latest official Node v26
-   build downloads, matches its checksum and starts. It also checks that the Ops Agent delivers
-   logs, each within 5 minutes. On failure the candidate is deleted.
+   build downloads, matches its checksum and starts. It installs the newest Python 3.13 build that
+   `actions/setup-python` offers for this Ubuntu version, and checks that user namespaces work. All
+   that has 8 minutes. The Ops Agent then has 5 minutes to deliver logs. On failure the candidate is deleted.
 3. **Promote.** The candidate is copied into the `runnerforge-runner` image family, with the version's
    dots replaced by dashes (for example `runnerforge-runner-image-0-4-2`).
 4. **Retain.** Every image older than the 5 newest in the family is deprecated and scheduled for
