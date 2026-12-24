@@ -46,8 +46,8 @@ apps/orchestrator/src/runnerforge/  FastAPI app
   reconcile.py       job-record reconciler (/reconcile, every 5 min; ADR-018)
   registry.py        tenant registry rows + Limits (ADR-019) admission.py   installation events, shadow admission, registry backfill
   config.py          env-driven settings                machine_policy.py label → machine type
-  job_store.py       per-job record store (ADR-018; Firestore or no-op, fail-open)
-  slots.py           slot ledger (ADR-020 step 5; `capacity` docs, shadow: logged, not enforced)
+  job_store.py       per-job record store (ADR-018; Firestore or no-op, fail-open; a start's claim takes its slot)
+  slots.py           slot ledger (ADR-020 step 5; `capacity` docs): no slot, no VM; fails closed except for the owner
   admin.py           `runnerforge-admin` owner CLI for the registry (never imports config)
   validation.py / models.py / logger.py / tracing.py (OpenTelemetry)
 apps/orchestrator/tests/  unit/ (mocked), integration/ (TestClient + respx), fixtures/
@@ -70,7 +70,9 @@ to run tests): `GITHUB_WEBHOOK_SECRET`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_A
 optional `JOB_STORE` (`none` default | `firestore`), `FIRESTORE_DATABASE` (default `runnerforge`),
 `ADMISSION` (`allowlist` default | `registry`, ADR-019), and (ADR-020) `RUNNER_VM_PROJECT_ID` (default
 `GCP_PROJECT_ID`), `RUNNER_VM_SUBNETWORK` (empty = the `default` network) and `RUNNER_VM_SA_EMAIL` (empty = no
-service account; must be empty when the VM project differs from `GCP_PROJECT_ID`).
+service account; must be empty when the VM project differs from `GCP_PROJECT_ID`), and the pool caps `MAX_TOTAL_VMS`
+and `MAX_TOTAL_VCPUS` (default 0 = off; both required when the VM project differs, and a cap needs `ADMISSION=registry`
+and `JOB_STORE=firestore`, or startup fails).
 All are listed in `apps/orchestrator/.env.example`. Never read `.env` or key files.
 
 Toolchains: `mise.toml` (root + per-app) and `aqua.yaml` pin terraform 1.15.5, tflint 0.62.1, trivy 0.71.0,

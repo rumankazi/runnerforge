@@ -55,7 +55,9 @@ An anchor with no `Queued webhook outcome` for the same `request_id` is a lost e
 `policy_rejected`, `already_exists`, `already_completed`, `rejected` and `deferred` outcomes are expected and never lower the ratio. Bad labels show up in
 "Machine policy rejects by reason" instead, and admission rejections and deferrals in "Queued rejections and
 deferrals by reason". A `rejected` outcome with reason `registry_unavailable` is a lost job all the same; it has its
-own alert ([Registry unavailable](/docs/guides/runbooks/registry-unavailable)). If every job is being rejected, the
+own alert ([Registry unavailable](/docs/guides/runbooks/registry-unavailable)). So is one with reason
+`slots_unavailable` (no write saying the job waits is known to have landed), which has no alert yet: see
+[Job store write failures](/docs/guides/runbooks/job-store-writes) to list and re-run them. If every job is being rejected, the
 [Policy rejection storm](/docs/guides/runbooks/policy-rejections) alert fires.
 
 <Callout type="warn" title="Rollbacks fire this alert">

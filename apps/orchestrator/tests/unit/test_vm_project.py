@@ -76,9 +76,8 @@ def test_get_and_delete_go_to_the_vm_project(client, pool, call, method):
         lambda: compute_client.get_vm_labels_by_job("1", "2", "3"),
         lambda: compute_client.find_vms_by_job_id("1", "2", "3"),
         lambda: compute_client.list_runnerforge_vms(),
-        lambda: compute_client.active_vm_names(7),
     ],
-    ids=["labels-by-job", "find", "list", "active"],
+    ids=["labels-by-job", "find", "list"],
 )
 def test_lists_go_to_the_vm_project(client, pool, call):
     asyncio.run(call())

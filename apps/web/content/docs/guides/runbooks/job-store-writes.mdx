@@ -1,6 +1,6 @@
 ---
 title: Job store write failures
-description: Runbook for "Job store write failures >= 3 (15m)", job records going missing while jobs keep running.
+description: Runbook for "Job store write failures >= 3 (15m)", job records going missing and tenants' jobs waiting.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
@@ -19,10 +19,16 @@ even when the write landed.
 
 ## Impact
 
-Jobs are not affected. Every store call is bounded at 2 s and fails open, so VMs are still created and deleted
-([ADR-018](/docs/design/decisions#per-job-state-in-firestore-behind-a-jobstore-protocol)). What's lost is the
-jobs' records in the Firestore database `runnerforge`: a webhook whose write failed leaves a gap in that job's
-history. A degraded store also adds up to about 4 s to each `queued` webhook.
+The allow-listed owner's jobs still get their VMs, as long as the pool caps (`MAX_TOTAL_VMS`, `MAX_TOTAL_VCPUS`) are
+off. Everyone else's need a slot from the ledger in the same Firestore
+([ADR-020](/docs/design/decisions#hosted-isolation-a-pool-project-for-tenant-vms)): while it can't answer, they are deferred
+(`slots_unavailable`) and the reconciler starts them once Firestore recovers. A job none of whose
+writes is known to have landed is **rejected**, and usually lost: list those with step 4, and re-run the ones still queued.
+
+VMs are still deleted when their jobs end. Records in the database `runnerforge` have gaps: every store call is
+bounded at 2 s, and a webhook whose write failed carries on without it
+([ADR-018](/docs/design/decisions#per-job-state-in-firestore-behind-a-jobstore-protocol)). A `queued` webhook takes up
+to about 7 s longer, or 9 s in all for one that ends deferred or rejected.
 
 ## Diagnose
 
@@ -61,19 +67,34 @@ gcloud firestore databases describe --database=runnerforge --project=runnerforge
 grouped by `response_code` for database `runnerforge`. Non-`OK` codes confirm the store side; only `OK` codes
 point back at the orchestrator.
 
+**4. List the jobs that waited or were lost.** `rejected` ones must be re-run by hand.
+
+```bash
+gcloud logging read '
+  resource.type="cloud_run_revision"
+  resource.labels.service_name="runnerforge-orchestrator"
+  jsonPayload.message="Queued webhook outcome"
+  jsonPayload.reason="slots_unavailable"
+' --project=runnerforge --freshness=1d --limit=100 \
+  --format='table(timestamp, jsonPayload.outcome, jsonPayload.repo, jsonPayload.run_id, jsonPayload.installation_id)'
+```
+
 ## Mitigate
 
 <Callout type="warn" title="Mutations">
   A rollback or a Terraform change touches production.
 </Callout>
 
-- **Firestore incident:** nothing to change. Writes fail open and recover when Firestore does. Records for jobs that
-  ran during the incident stay incomplete.
+- **Firestore incident:** nothing to change. Writes recover when Firestore does, and the reconciler starts the
+  deferred jobs. Re-run the rejected ones (step 4). Records for jobs that ran during the incident stay incomplete.
 - **IAM or env change:** restore it through Terraform (`firestore.tf`, `cloud_run.tf`). An env fix takes effect
   with the next orchestrator release.
 - **Regression after a release:** roll back with the `rollback` mode of `deploy-orchestrator.yaml`
-  (approval-gated).
-- **To stop the writes entirely:** set `JOB_STORE=none` in `cloud_run.tf`. It takes effect with the next release.
+  (approval-gated). Once any installation but the owner's is approved, never to a revision before hard slots
+  (ADR-020 step 5): it only counts VMs, and can go over a tenant's limit.
+- **To stop the writes entirely:** set `JOB_STORE=none` in `cloud_run.tf`. It takes effect with the next release. It
+  also turns off the tenant registry and the slot ledger, so only allow-listed installations get VMs, and the
+  orchestrator won't start with it while a pool cap is set.
 
 ## Escalate
 

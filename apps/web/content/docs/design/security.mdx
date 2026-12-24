@@ -23,7 +23,7 @@ Cloud Run is public (`INGRESS_TRAFFIC_ALL`, `allUsers` as `roles/run.invoker` in
 
    With `ADMISSION=allowlist`, the default for a self-hosted install, an installation not listed in `ALLOWED_INSTALLATION_IDS` gets a 200, an `Installation not allowed` warning, and no VM. That gate runs before the `Webhook event received` line, so those installations don't count toward the lost-webhook ratio.
 5. **Machine policy.** `machine_policy.py` resolves labels to a machine type. GitHub's default runner labels `self-hosted`, `linux` and `x64` are accepted as no-ops. Any other unknown label, including `windows`, `macos` and `arm64`, rejects the job. Literal machine types (for example `n2-standard-8`) are checked against the zone's machine-type list, which is loaded at startup. If that list can't be loaded, the check is permissive and GCE rejects an invalid type at create time.
-6. **Limits** (registry mode, approved installations with limits; `admission.py`, `handlers.py`). A size above `max_size`, or a literal machine type the limits don't allow, is rejected (`limit_size`). `spot_only` forces Spot, and the VM's runtime cap becomes `max_runtime_minutes` plus 15 minutes. At `max_concurrent_vms` running VMs (one GCE list on the `installation_id` label), the job is deferred, and the reconciler starts it when a slot frees. If that count fails, or the deferral can't be recorded, the job is admitted.
+6. **Limits** (registry mode, approved installations with limits; `admission.py`, `handlers.py`). A size above `max_size`, or a literal machine type the limits don't allow, is rejected (`limit_size`). `spot_only` forces Spot, and the VM's runtime cap becomes `max_runtime_minutes` plus 15 minutes. Each VM needs a slot, taken in a Firestore transaction before the VM is made (`slots.py`): at `max_concurrent_vms` held slots the job is deferred, and the reconciler starts it when one frees. This fails closed. If the slot ledger can't answer, the job is deferred, or rejected if that can't be recorded either. Only the allow-listed owner's jobs go ahead, and only while the caps on all VMs together (`MAX_TOTAL_VMS`, `MAX_TOTAL_VCPUS`) are off, as they are today.
 
 ### Allow-list semantics
 
@@ -40,8 +40,8 @@ The table is allowlist mode. In registry mode the list only names the installati
 
 In production, Terraform sets it from `var.allowed_installation_ids` and `ADMISSION` from `var.admission` (`variables.tf`, `cloud_run.tf`). The first variable validates that every ID is numeric, the second that the mode is `allowlist` or `registry`; a typo in `ADMISSION` also fails at startup. CD builds each orchestrator revision from the current service template, while the revision Terraform creates gets no traffic. **A change to either therefore takes effect with the next orchestrator release**, not with the Terraform apply. Never roll back to allowlist mode with an empty list: it admits nobody.
 
-<Callout type="warn" title="Limits are soft">
-  Per-installation limits (`registry.Limits`, beta defaults in [Limits](/docs/guides/limits#per-installation-limits)) cap each approved tenant, but each job counts VMs before any of them exists, so a burst can overshoot `max_concurrent_vms`, and a failed count admits. Allow-listed installations have no limits. The hard ceilings are project-wide GCE quotas in `europe-west4`, which every installation shares: the quota preferences in `quotas.tf` (200 instances, 1,500 GB SSD) and GCP's default per-family CPU quotas.
+<Callout type="warn" title="No cap on all installations together yet">
+  Per-installation limits (`registry.Limits`, beta defaults in [Limits](/docs/guides/limits#per-installation-limits)) cap each approved tenant, also in a burst. Allow-listed installations have no limits, and the caps on all VMs together are off until the move to the pool project. Until then the ceilings are project-wide GCE quotas in `europe-west4`, which every installation shares: the quota preferences in `quotas.tf` (200 instances, 1,500 GB SSD) and GCP's default per-family CPU quotas.
 </Callout>
 
 ## Request paths: `/sweep` and `/reconcile`
@@ -180,7 +180,7 @@ These resources also have `lifecycle { prevent_destroy = true }`. `.github/CODEO
 ## Known gaps
 
 - Installation tokens aren't down-scoped to the job's repository.
-- Per-installation limits are soft: a burst of jobs can overshoot the concurrency limit, and a failed concurrency count admits the job.
+- The caps on all installations' VMs together are off, so only the project's quotas stop one tenant's use from affecting another's.
 - All tenants' VMs share one project, one zone and the `default` VPC. Per-tenant isolation is planned.
 - The orchestrator's `compute.instanceAdmin.v1` is project-wide.
 - `ci-terraform-apply` holds `roles/editor`. This is an explicit exception in `no_basic_roles.rego`.

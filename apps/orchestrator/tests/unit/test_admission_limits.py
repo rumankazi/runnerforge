@@ -224,27 +224,6 @@ def test_machine_type_vcpus(monkeypatch):
     assert compute_client.machine_type_vcpus("e2-small") is None
 
 
-def test_active_vm_names_lists_only_slot_holders(monkeypatch):
-    client = MagicMock()
-    client.list.return_value = [
-        SimpleNamespace(name=f"vm-{status}", status=status)
-        for status in ("PROVISIONING", "STAGING", "RUNNING", "STOPPING", "TERMINATED")
-    ]
-    monkeypatch.setattr(compute_client, "_compute_client", client)
-
-    assert asyncio.run(compute_client.active_vm_names(42)) == {
-        "vm-PROVISIONING",
-        "vm-STAGING",
-        "vm-RUNNING",
-    }
-
-    kwargs = client.list.call_args.kwargs
-    assert kwargs["request"].filter == (
-        "labels.runner=runnerforge AND labels.installation_id=42"
-    )
-    assert kwargs["timeout"] == compute_client.ACTIVE_VMS_TIMEOUT_SECONDS
-
-
 @pytest.mark.parametrize(
     "name", ["runnerforge-Dev_Box", "runnerforge-" + "a" * 60, "runnerforge-x-"]
 )

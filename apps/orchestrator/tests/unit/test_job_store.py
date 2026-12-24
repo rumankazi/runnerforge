@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -6,16 +7,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from google.api_core.exceptions import (
     AlreadyExists,
-    FailedPrecondition,
     NotFound,
     ServiceUnavailable,
 )
 from google.auth.exceptions import DefaultCredentialsError
-from google.cloud import firestore
 
 from runnerforge import job_store
 from runnerforge.config import parse_job_store
 from runnerforge.job_store import (
+    Claim,
     CreateResult,
     FirestoreJobStore,
     NoopJobStore,
@@ -23,6 +23,7 @@ from runnerforge.job_store import (
     job_key,
 )
 from runnerforge.models import WorkflowJobEvent
+from runnerforge.slots import NO_CAPS, Caps, Holder, SlotRequest
 
 KEY = "111-222-1"
 BASE = {"installation_id": 7, "schema_version": 1}
@@ -630,89 +631,198 @@ def test_claimable(rec, expected_start, claimable):
     assert job_store.claimable(rec, expected_start) is claimable
 
 
-def _claim_doc(data: dict | None, exists: bool = True) -> MagicMock:
-    doc = MagicMock()
-    snapshot = MagicMock()
-    snapshot.exists = exists
-    snapshot.to_dict.return_value = data
-    snapshot.update_time = "read-time"
-    doc.get = AsyncMock(return_value=snapshot)
-    doc.update = AsyncMock()
-    return doc
-
-
-DECISION = {"kind": "vm_submitted", "source": "reconcile", "start": 1}
+DECISION = {
+    "kind": "vm_submitted",
+    "source": "reconcile",
+    "start": 1,
+    "at": datetime(2026, 11, 1, 12, 0, tzinfo=UTC),
+}
 NEXT = datetime(2026, 11, 1, 12, 5, tzinfo=UTC)
+DEFERRED = {
+    "installation_id": 7,
+    "decision": {"kind": "deferred", "reason": "limit_concurrency", "active_vms": 2},
+    "vm": {"outcome": "failure"},
+    "checks": 3,
+}
+CLAIMED = {
+    "installation_id": 7,
+    "decision": DECISION,
+    "next_check_at": NEXT,
+    "checks": 0,
+}
 
 
-async def test_claim_start_replaces_the_decision_conditionally():
-    doc = _claim_doc({"decision": {"kind": "deferred", "reason": "limit_concurrency"}})
-    client = _client_with_doc(doc)
-    client.write_option.return_value = "unchanged-since-read"
+def _slot(name: str = f"runnerforge-{KEY}", limit: int | None = 2) -> SlotRequest:
+    expires_at = datetime.now(UTC) + timedelta(hours=1)
+    return SlotRequest(name, 7, KEY, 4, limit, expires_at, "reconcile")
 
-    claimed = await FirestoreJobStore(client).claim_start(KEY, 0, DECISION, NEXT)
 
-    assert claimed is True
-    (fields,), kwargs = doc.update.await_args
-    assert fields == {
-        "decision": DECISION,
-        "vm": firestore.DELETE_FIELD,
-        "preempted": firestore.DELETE_FIELD,
-        "errored": firestore.DELETE_FIELD,
-        "next_check_at": NEXT,
-        "checks": 0,
+def _held(*names: str) -> dict:
+    now = datetime.now(UTC)
+    later = now + timedelta(hours=1)
+    return {
+        "holders": {
+            n: Holder(n, 7, None, 4, "webhook", now, later).to_value() for n in names
+        }
     }
-    client.write_option.assert_called_once_with(last_update_time="read-time")
-    assert kwargs == {"option": "unchanged-since-read", "retry": None}
+
+
+async def _claim(db, slot, caps=NO_CAPS) -> Claim:
+    return await FirestoreJobStore(db).claim_start(KEY, 0, DECISION, NEXT, slot, caps)
+
+
+async def test_claim_takes_slot_and_record_together(db, caplog):
+    db.jobs[KEY] = DEFERRED
+
+    with caplog.at_level(logging.INFO):
+        claim = await _claim(db, _slot())
+
+    assert claim == Claim("claimed", slot_granted=True)
+    [transaction] = db.transactions
+    assert transaction.max_attempts == 5
+    assert db.read_paths == [
+        ("capacity", "inst-7"),
+        ("capacity", "pool"),
+        ("jobs", KEY),
+    ]
+    # The whole decision is replaced, and the last attempt's verdict is gone.
+    assert db.jobs[KEY] == CLAIMED
+    for doc in ("inst-7", "pool"):
+        assert set(db.docs[doc]["holders"]) == {f"runnerforge-{KEY}"}
+    [record] = [r for r in caplog.records if r.message == "Slot decision"]
+    assert (record.outcome, record.source) == ("granted", "reconcile")
+
+
+async def test_claim_installation_full_leaves_the_record(db):
+    db.jobs[KEY] = DEFERRED
+    db.docs["inst-7"] = _held("a", "b")
+
+    assert await _claim(db, _slot()) == Claim("installation_full")
+
+    assert db.jobs[KEY] == DEFERRED
+    assert db.read_paths == [("capacity", "inst-7")]
+
+
+async def test_claim_pool_full_registers_a_waiter_only(db):
+    db.jobs[KEY] = DEFERRED
+    db.docs["pool"] = _held("a")
+
+    assert await _claim(db, _slot(), Caps(max_total_vms=1)) == Claim("pool_full")
+
+    assert db.jobs[KEY] == DEFERRED
+    assert set(db.docs["pool"]["waiters"]) == {KEY}
+    assert set(db.docs["pool"]["holders"]) == {"a"}
+    assert "inst-7" not in db.docs
 
 
 @pytest.mark.parametrize(
-    ("data", "exists"),
-    [(None, False), ({"in_progress": {"runner_name": "r"}}, True)],
-    ids=["missing", "running"],
+    "rec",
+    [
+        None,
+        {"in_progress": {"runner_name": "r"}},
+        {"completed": {"conclusion": "success"}},
+        # Another run took it.
+        {"decision": {**DECISION, "at": NEXT}},
+        # This claim's own, but the job runs by now.
+        {"decision": DECISION, "in_progress": {"runner_name": "r"}},
+    ],
+    ids=["missing", "running", "done", "started", "own-running"],
 )
-async def test_claim_start_refuses_records_it_cant_take(data, exists):
-    doc = _claim_doc(data, exists=exists)
+@pytest.mark.parametrize("caps", [NO_CAPS, Caps(max_total_vms=1)])
+async def test_claim_refuses_records_it_cant_take_and_takes_no_slot(
+    db, rec, caps, caplog
+):
+    if rec is not None:
+        db.jobs[KEY] = rec
+    db.docs["pool"] = _held("a")
+    before = copy.deepcopy(db.collections)
 
-    claimed = await FirestoreJobStore(_client_with_doc(doc)).claim_start(
-        KEY, 0, DECISION, NEXT
+    with caplog.at_level(logging.INFO):
+        assert await _claim(db, _slot(), caps) == Claim("moved_on")
+
+    assert db.collections == before
+    [record] = [r for r in caplog.records if r.message == "Slot decision"]
+    assert record.outcome == "moved_on"
+
+
+async def test_claim_reports_held_as_not_granted(db):
+    db.jobs[KEY] = DEFERRED
+    db.docs["pool"] = _held(f"runnerforge-{KEY}")
+
+    assert await _claim(db, _slot()) == Claim("claimed", slot_granted=False)
+
+
+async def test_claim_without_a_slot_touches_only_the_record(db, caplog):
+    db.jobs[KEY] = DEFERRED
+
+    with caplog.at_level(logging.INFO):
+        assert await _claim(db, None) == Claim("claimed", slot_granted=False)
+
+    assert db.jobs[KEY] == CLAIMED
+    assert db.docs == {} and db.read_paths == [("jobs", KEY)]
+    assert not caplog.records
+
+
+async def test_claim_finds_its_own_earlier_attempt(db):
+    """The first try landed but its answer got lost: the owner's second one,
+    without a slot, must still start the VM."""
+    db.jobs[KEY] = DEFERRED
+    await _claim(db, _slot())
+
+    assert await _claim(db, None) == Claim("claimed", slot_granted=False)
+    assert db.jobs[KEY] == CLAIMED
+
+
+async def test_claim_loses_to_a_concurrent_claim(db):
+    db.jobs[KEY] = DEFERRED
+    store = FirestoreJobStore(db)
+    other = {**DECISION, "at": NEXT}
+
+    claims = await asyncio.gather(
+        store.claim_start(KEY, 0, DECISION, NEXT, _slot(), NO_CAPS),
+        store.claim_start(KEY, 0, other, NEXT, _slot(), NO_CAPS),
     )
 
-    assert claimed is False
-    doc.update.assert_not_awaited()
+    assert sorted(c.outcome for c in claims) == ["claimed", "moved_on"]
 
 
-async def test_claim_start_loses_to_a_concurrent_write(caplog):
-    doc = _claim_doc({})
-    doc.update.side_effect = FailedPrecondition("changed")
+async def test_claim_with_a_slot_failing_is_not_a_job_store_write_failure(db, caplog):
+    """Contention on the ledger must not fire the job-store alert."""
+    db.fail = ServiceUnavailable("down")
 
-    with caplog.at_level(logging.WARNING):
-        claimed = await FirestoreJobStore(_client_with_doc(doc)).claim_start(
-            KEY, 0, DECISION, NEXT
-        )
+    assert await _claim(db, _slot()) == Claim("failed")
 
-    assert claimed is False
-    assert _failure_records(caplog) == []  # expected, not a failure
+    assert _failure_records(caplog) == []
+    [record] = [r for r in caplog.records if r.message == "Slot decision"]
+    assert (record.outcome, record.error_class) == ("unavailable", "ServiceUnavailable")
 
 
-async def test_claim_start_fails_closed(caplog):
-    doc = _claim_doc({})
-    doc.get.side_effect = ServiceUnavailable("down")
+async def test_claim_without_a_slot_failing_is_logged(db, caplog):
+    db.fail = ServiceUnavailable("down")
 
-    with caplog.at_level(logging.WARNING):
-        claimed = await FirestoreJobStore(_client_with_doc(doc)).claim_start(
-            KEY, 0, DECISION, NEXT
-        )
+    assert await _claim(db, None) == Claim("failed")
 
-    assert claimed is False
     [record] = _failure_records(caplog)
-    assert record.operation == "claim_start"
+    assert (record.operation, record.job_key) == ("claim_start", KEY)
+    assert not [r for r in caplog.records if r.message == "Slot decision"]
+
+
+async def test_claim_past_its_bound_never_commits(db, monkeypatch):
+    monkeypatch.setattr(job_store, "CLAIM_TIMEOUT_SECONDS", 0.01)
+    db.jobs[KEY] = DEFERRED
+    db.delay = 0.02
+
+    assert await _claim(db, _slot()) == Claim("failed")
+
+    await asyncio.sleep(0.15)
+    assert db.jobs[KEY] == DEFERRED and db.docs == {}
 
 
 async def test_noop_store_claims_and_lists_nothing():
     store = NoopJobStore()
     assert await store.list_open_by_installation(7, 20) == []
-    assert await store.claim_start(KEY, 0, DECISION, NEXT) is False
+    claim = await store.claim_start(KEY, 0, DECISION, NEXT, None, NO_CAPS)
+    assert claim == Claim("failed")
 
 
 # --- writes without base fields (ADR-019 step 4) ---

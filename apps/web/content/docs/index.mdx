@@ -81,7 +81,8 @@ that asks for `runnerforge`, and deletes it when the job completes. Terraform ow
 - No always-on compute: Cloud Run has `min_instance_count = 0` and bills only time spent on requests, and VMs
   are created only for queued jobs. See [Cost when idle](/docs/design/architecture#cost-when-idle).
 - VM state lives on the VM itself, in labels and metadata (ADR-004). Each job's history is a record in
-  Firestore, written fail-open so a store problem never blocks a job (ADR-018).
+  Firestore, written fail-open: a failed record write never blocks a job (ADR-018). Each VM needs a slot from the
+  ledger in the same Firestore, though, so an outage makes every job wait except the allow-listed owner's (ADR-020).
 - The runner image ships through its own automated pipeline (`deploy-runner-image.yaml`): build, smoke
   test, promote to the image family, keep the five newest images active.
 

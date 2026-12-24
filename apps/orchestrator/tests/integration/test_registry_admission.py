@@ -14,7 +14,7 @@ import respx
 from fastapi.testclient import TestClient
 from google.cloud import compute_v1
 
-from runnerforge import admission, registry
+from runnerforge import admission, main, registry
 from runnerforge.compute_client import MAX_VM_RUN_DURATION, OperationHandle
 from runnerforge.main import app
 from runnerforge.registry import (
@@ -59,7 +59,7 @@ def fake_registry(monkeypatch) -> FakeRegistry:
 
 
 @pytest.fixture
-def vm(monkeypatch) -> dict[str, AsyncMock]:
+def vm(monkeypatch, fake_slot_ledger) -> dict[str, AsyncMock]:
     handle = OperationHandle(
         name="op-1",
         project="test-project",
@@ -70,10 +70,8 @@ def vm(monkeypatch) -> dict[str, AsyncMock]:
     )
     mocks = {
         "create": AsyncMock(return_value=handle),
-        "count": AsyncMock(return_value=set()),
     }
     monkeypatch.setattr("runnerforge.handlers.create_vm", mocks["create"])
-    monkeypatch.setattr("runnerforge.handlers.active_vm_names", mocks["count"])
     monkeypatch.setattr("runnerforge.main.wait_for_vm_creation", AsyncMock())
     return mocks
 
@@ -201,7 +199,7 @@ def test_a_suspended_tenant_gets_its_rejection_recorded(
 
 
 def test_a_job_above_max_size_is_rejected(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog
+    fixtures_dir, fake_registry, fake_job_store, fake_slot_ledger, vm, caplog
 ):
     _approve(fake_registry, BETA_DEFAULTS)
 
@@ -214,7 +212,7 @@ def test_a_job_above_max_size_is_rejected(
         "reason": "limit_size",
         "machine_type": "n2-standard-8",
     }
-    vm["count"].assert_not_awaited()
+    assert fake_slot_ledger.acquired == []
     vm["create"].assert_not_awaited()
 
 
@@ -224,7 +222,14 @@ def test_a_job_above_max_size_is_rejected(
 @respx.mock
 @pytest.mark.parametrize("allowlisted", [True, False])
 def test_unlimited_tenants_skip_the_limits(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog, monkeypatch, allowlisted
+    fixtures_dir,
+    fake_registry,
+    fake_job_store,
+    fake_slot_ledger,
+    vm,
+    caplog,
+    monkeypatch,
+    allowlisted,
 ):
     if allowlisted:
         monkeypatch.setattr(
@@ -243,15 +248,15 @@ def test_unlimited_tenants_skip_the_limits(
     assert kwargs["machine_type"] == "n2-standard-16"
     assert kwargs["spot"] is False
     assert kwargs["max_run_duration"] == MAX_VM_RUN_DURATION
-    vm["count"].assert_not_awaited()
+    [(req, _)] = fake_slot_ledger.acquired
+    assert req.per_installation is None
 
 
 @respx.mock
 def test_limits_force_spot_and_cap_the_runtime(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog
+    fixtures_dir, fake_registry, fake_job_store, fake_slot_ledger, vm, caplog
 ):
     _approve(fake_registry, Limits(max_concurrent_vms=2, max_runtime_minutes=30))
-    vm["count"].return_value = {"runnerforge-9-9-1"}
     _mock_github_tokens()
 
     with caplog.at_level(logging.INFO):
@@ -261,11 +266,13 @@ def test_limits_force_spot_and_cap_the_runtime(
     kwargs = vm["create"].await_args.kwargs
     assert kwargs["spot"] is True
     assert kwargs["max_run_duration"] == timedelta(minutes=45)
-    vm["count"].assert_awaited_once_with(INSTALLATION_ID)
+    [(req, _)] = fake_slot_ledger.acquired
+    assert (req.installation_id, req.per_installation) == (INSTALLATION_ID, 2)
     assert fake_job_store.fact("decision")["fact"] == {
         "kind": "vm_submitted",
         "machine_type": "n2-standard-4",
         "spot": True,
+        "reason": None,
     }
 
 
@@ -273,96 +280,46 @@ def test_limits_force_spot_and_cap_the_runtime(
 
 
 def test_a_job_at_the_limit_is_deferred(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog
+    fixtures_dir, fake_registry, fake_job_store, fake_slot_ledger, vm, caplog
 ):
     _approve(fake_registry, BETA_DEFAULTS)
-    vm["count"].return_value = {"runnerforge-9-9-1", "runnerforge-9-8-1"}
+    fake_slot_ledger.outcome = "installation_full"
 
     with caplog.at_level(logging.INFO):
         response = _post(fixtures_dir)
 
     assert response.status_code == 200
     assert _outcome(caplog) == ("deferred", "limit_concurrency")
-    assert fake_job_store.fact("decision")["fact"] == {
+    # The ledger writes the deferral with its decision (test_slot_ledger.py).
+    [defer] = fake_slot_ledger.deferrals
+    assert (defer.collection, defer.key) == ("jobs", KEY)
+    assert defer.decision == {
         "kind": "deferred",
-        "reason": "limit_concurrency",
-        "active_vms": 2,
         "machine_type": "n2-standard-4",
         "spot": True,
     }
     vm["create"].assert_not_awaited()
 
 
-@respx.mock
-def test_a_deferral_that_cant_be_stored_is_admitted(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog
+def test_a_slow_registry_read_comes_off_the_slot_timeout(
+    fixtures_dir, fake_registry, fake_job_store, fake_slot_ledger, vm, monkeypatch
 ):
     _approve(fake_registry, BETA_DEFAULTS)
-    vm["count"].return_value = {"a", "b", "c"}
-    fake_job_store.record_result = False
-    _mock_github_tokens()
+    fake_slot_ledger.outcome = "installation_full"
+    real = time.monotonic
+    decide = main.decide_admission
 
-    with caplog.at_level(logging.INFO):
-        _post(fixtures_dir)
+    async def slow(installation_id):
+        # Only this call is slow: the clock jumps 3 s around it.
+        admission = await decide(installation_id)
+        monkeypatch.setattr(main.time, "monotonic", lambda: real() + 3.0)
+        return admission
 
-    assert _outcome(caplog) == ("vm_submitted", "deferral_unrecorded")
-    assert "Deferral not recorded, admitting" in _messages(caplog)
-    decisions = [f["fact"] for f in fake_job_store.facts if f["name"] == "decision"]
-    assert decisions[-1]["deferral_unrecorded"] is True
-    vm["create"].assert_awaited_once()
+    monkeypatch.setattr(main, "decide_admission", slow)
 
+    _post(fixtures_dir)
 
-@respx.mock
-def test_a_failed_concurrency_check_admits(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog
-):
-    _approve(fake_registry, BETA_DEFAULTS)
-    vm["count"].side_effect = RuntimeError("gce down")
-    _mock_github_tokens()
-
-    with caplog.at_level(logging.INFO):
-        _post(fixtures_dir)
-
-    assert _outcome(caplog) == ("vm_submitted", None)
-    failed = next(
-        r for r in caplog.records if r.message == "Concurrency check failed, admitting"
-    )
-    assert failed.error_class == "RuntimeError"
-
-
-@respx.mock
-def test_a_redelivered_job_at_the_limit_is_not_deferred(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog
-):
-    _approve(fake_registry, BETA_DEFAULTS)
-    # Its own VM exists, and with another one the tenant is at its limit.
-    vm["count"].return_value = {f"runnerforge-{KEY}", "runnerforge-9-9-1"}
-    vm["create"].return_value = None  # GCE: AlreadyExists
-    _mock_github_tokens()
-
-    with caplog.at_level(logging.INFO):
-        _post(fixtures_dir)
-
-    assert _outcome(caplog) == ("already_exists", None)
-    assert fake_job_store.fact("decision")["fact"]["kind"] == "already_exists"
-
-
-@respx.mock
-def test_a_slow_concurrency_check_admits(
-    fixtures_dir, fake_registry, fake_job_store, vm, caplog, monkeypatch
-):
-    _approve(fake_registry, BETA_DEFAULTS)
-    vm["count"].side_effect = TimeoutError
-    _mock_github_tokens()
-
-    with caplog.at_level(logging.INFO):
-        _post(fixtures_dir)
-
-    assert _outcome(caplog) == ("vm_submitted", None)
-    failed = next(
-        r for r in caplog.records if r.message == "Concurrency check failed, admitting"
-    )
-    assert failed.error_class == "TimeoutError"
+    assert fake_slot_ledger.timeouts == [pytest.approx(2.0, abs=0.1)]
 
 
 # --- readiness from the runner's VM ---

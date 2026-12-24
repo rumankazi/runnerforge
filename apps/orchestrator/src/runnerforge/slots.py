@@ -2,21 +2,27 @@
 
 Which runner VMs hold a slot, kept in Firestore so every Cloud Run instance
 sees the same count. Two levels, so a tenant's burst contends on its own
-document and only its winners reach the shared one:
+document and only requests within its limit reach the shared one:
 
 - `capacity/inst-<id>`: one installation's holders, for its
   `max_concurrent_vms` limit;
 - `capacity/pool`: every holder, for the global caps, plus `released`: VMs
   released lately. The pool keeps counting a released VM for RELEASE_HOLD
   (its delete takes a while to free quota), and repair never adopts a name
-  released just before or after its listing.
+  released just before or after its listing. With the caps on it also holds
+  `waiters`: jobs the full pool turned away, whose place in the queue a new
+  webhook may not take.
 
 Holders are keyed by VM name, so a retried or redelivered acquire is
 idempotent. Most VM ends send no signal (runtime cap, Spot preemption, a guest
 powering off, a lost webhook), so slots are released by repairing the ledger
 against the reconciler's GCE listing, not by events alone.
 
-Release 1 is shadow mode: decisions are written and logged, not enforced.
+Decisions are enforced: a VM is made only for a request that got a slot. One
+transaction decides, and also writes what follows from the answer: the
+webhook's deferral here, a reconciler start's claim in job_store. Every
+transaction takes its documents in one order (installation, pool, job).
+Callers decide what an unanswered request means (handlers.slots_fail_open).
 
 Like the registry, this module doesn't import config: caps come in as
 parameters. Every Firestore call is bounded (`_bounded`) and never raises.
@@ -24,13 +30,15 @@ parameters. Every Firestore call is bounded (`_bounded`) and never raises.
 
 import asyncio
 import logging
+import random
 import re
 import time
-from collections.abc import Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
+from google.api_core.exceptions import Aborted
 from google.cloud import firestore
 
 from runnerforge.models import VmInfo
@@ -66,13 +74,22 @@ STOPPING_STATUSES = frozenset({"STOPPING", "PENDING_STOP"})
 ACQUIRE_TIMEOUT_SECONDS = 3.0
 RELEASE_TIMEOUT_SECONDS = 2.0
 REPAIR_TIMEOUT_SECONDS = 10.0
-MAX_ATTEMPTS = 3
+# Attempts at a contended transaction; the bounds above still end the call.
+MAX_ATTEMPTS = 5
+# A retry waits a random time up to this, so transactions that collided don't
+# collide again.
+RETRY_JITTER_SECONDS = 0.1
+# A waiter nobody has seen for this long (its job was cancelled, or the
+# reconciler is down) stops holding room in the pool. The capacity pass, every
+# 5 minutes, refreshes the ones still waiting.
+WAITER_TTL = timedelta(minutes=15)
 
 Outcome = Literal[
     "granted",  # this call added the holder
     "held",  # the VM already holds a slot (a redelivery or a retry)
     "installation_full",
     "pool_full",
+    "moved_on",  # the job started, ended, or the reconciler already took it
     "unavailable",  # the ledger couldn't answer in time
     "skipped",  # no ledger (JOB_STORE=none) or not asked
 ]
@@ -208,6 +225,15 @@ class Caps:
     max_total_vms: int = 0
     max_total_vcpus: int = 0
 
+    @property
+    def enabled(self) -> bool:
+        return self.max_total_vms > 0 or self.max_total_vcpus > 0
+
+    def too_big(self, vcpus: int) -> bool:
+        """Bigger than the whole vCPU cap: it would never fit, and would
+        hold up every job behind it."""
+        return 0 < self.max_total_vcpus < vcpus
+
 
 NO_CAPS = Caps()
 
@@ -216,12 +242,47 @@ NO_CAPS = Caps()
 class SlotRequest:
     vm_name: str
     installation_id: int
-    job_key: str | None
+    job_key: str
     vcpus: int
     # The installation's `max_concurrent_vms`; None is unlimited.
     per_installation: int | None
     expires_at: datetime
     source: Literal["webhook", "reconcile"]
+    # The job's place in the queue if the pool is full.
+    queued_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Waiter:
+    """A job the full pool turned away, keyed by its job key."""
+
+    installation_id: int | None
+    vcpus: int
+    queued_at: datetime
+    seen_at: datetime
+
+    def to_value(self) -> dict[str, Any]:
+        return {
+            "installation_id": self.installation_id,
+            "vcpus": self.vcpus,
+            "queued_at": self.queued_at,
+            "seen_at": self.seen_at,
+        }
+
+
+def waiter_from_value(value: Any) -> Waiter | None:
+    """A waiter that doesn't parse is dropped: its job only loses its place."""
+    data = value if isinstance(value, dict) else {}
+    vcpus = _int(data.get("vcpus"))
+    queued_at, seen_at = data.get("queued_at"), data.get("seen_at")
+    if (
+        vcpus is None
+        or vcpus < 0
+        or not isinstance(queued_at, datetime)
+        or not isinstance(seen_at, datetime)
+    ):
+        return None
+    return Waiter(_int(data.get("installation_id")), vcpus, queued_at, seen_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +291,7 @@ class Decision:
     holders: dict[str, Holder]
     released: dict[str, Released]
     changed: bool
+    waiters: dict[str, Waiter] = field(default_factory=dict)
 
 
 def _counted(
@@ -250,24 +312,41 @@ def decide(
     limit: int | None = None,
     caps: Caps = NO_CAPS,
     released: Mapping[str, Released] | None = None,
+    waiters: Mapping[str, Waiter] | None = None,
 ) -> Decision:
-    """One level's answer to an acquire. Expired holders and old tombstones
-    are dropped first; `changed` says whether the document needs a write."""
+    """One level's answer to an acquire. Expired holders, old tombstones and
+    stale waiters are dropped first; `changed` says whether the document
+    needs a write."""
     old_released = dict(released or {})
+    old_waiters = dict(waiters or {})
     live = {n: h for n, h in holders.items() if not h.expired(now)}
     kept = {
         n: r for n, r in old_released.items() if now - r.released_at < TOMBSTONE_TTL
     }
-    pruned = len(live) != len(holders) or len(kept) != len(old_released)
+    waiting = {k: w for k, w in old_waiters.items() if now - w.seen_at < WAITER_TTL}
+    # Out of the way for the count below, and gone for good on a grant.
+    own = waiting.pop(req.job_key, None)
+    changed = (
+        len(live) != len(holders)
+        or len(kept) != len(old_released)
+        or len(waiting) != len(old_waiters)
+    )
     if req.vm_name in live:
-        return Decision("held", live, kept, pruned)
+        return Decision("held", live, kept, changed, waiting)
     if limit is not None and len(live) >= limit:
-        return Decision("installation_full", live, kept, pruned)
+        return Decision("installation_full", live, kept, changed, waiting)
     vms, vcpus = _counted(live, kept, now)
+    if req.source == "webhook":
+        # Room is kept for jobs already waiting. The capacity pass doesn't
+        # count them: it serves them itself, oldest first.
+        vms += len(waiting)
+        vcpus += sum(w.vcpus for w in waiting.values())
     if (caps.max_total_vms and vms >= caps.max_total_vms) or (
         caps.max_total_vcpus and vcpus + req.vcpus > caps.max_total_vcpus
     ):
-        return Decision("pool_full", live, kept, pruned)
+        queued_at = own.queued_at if own is not None else req.queued_at or now
+        waiting[req.job_key] = Waiter(req.installation_id, req.vcpus, queued_at, now)
+        return Decision("pool_full", live, kept, True, waiting)
     # Held again: a capacity refund reuses the name of a VM GCE never made.
     kept.pop(req.vm_name, None)
     live[req.vm_name] = Holder(
@@ -279,7 +358,7 @@ def decide(
         now,
         req.expires_at,
     )
-    return Decision("granted", live, kept, True)
+    return Decision("granted", live, kept, True, waiting)
 
 
 @dataclass
@@ -289,6 +368,9 @@ class Ledger:
     pool: dict[str, Holder] = field(default_factory=dict)
     released: dict[str, Released] = field(default_factory=dict)
     installations: dict[int, dict[str, Holder]] = field(default_factory=dict)
+    # Not touched by `release` and `repair`, only carried through: they
+    # rewrite the pool's whole document.
+    waiters: dict[str, Waiter] = field(default_factory=dict)
 
 
 @dataclass
@@ -427,7 +509,7 @@ def repair(
         if new != old:
             changed.add(iid)
     return RepairPlan(
-        Ledger(pool, released, installations),
+        Ledger(pool, released, installations, ledger.waiters),
         changed,
         pool_changed,
         dropped,
@@ -468,17 +550,55 @@ class SlotResult:
 
 
 @dataclass(frozen=True, slots=True)
+class Deferral:
+    """The job's record of a webhook that found no free slot, written in the
+    transaction that decided it: a deferral nobody recorded would be a lost
+    job. The caller names the collection, since job_store imports this
+    module."""
+
+    collection: str
+    key: str
+    base: dict[str, Any]
+    decision: dict[str, Any]
+
+    def fields(self, result: SlotResult, now: datetime) -> dict[str, Any]:
+        """What to merge into the record, as `record_fact` would write it."""
+        why: dict[str, Any] = {"reason": "pool_full"}
+        if result.outcome == "installation_full":
+            why = {
+                "reason": "limit_concurrency",
+                "active_vms": result.installation_holders,
+            }
+        # The pool's counts stay out: tenants see their records, and those
+        # would show other tenants' use.
+        return {
+            **self.base,
+            "open": True,
+            "decision": {**self.decision, **why, "at": now, "source": "webhook"},
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class RepairResult:
     holders: int
     dropped: int
     adopted: int
+    # Holders per installation after the repair: what its limit counts.
+    by_installation: dict[int, int] = field(default_factory=dict)
 
 
 class SlotLedger(Protocol):
     enabled: bool
 
-    async def acquire(self, req: SlotRequest, caps: Caps) -> SlotResult:
-        """Take a slot for `req.vm_name`. Never raises."""
+    async def acquire(
+        self,
+        req: SlotRequest,
+        caps: Caps,
+        defer: Deferral,
+        timeout: float = ACQUIRE_TIMEOUT_SECONDS,
+    ) -> SlotResult:
+        """Take a slot for `req.vm_name`, or record `defer` if there is none
+        free. Never raises."""
         ...
 
     async def release(
@@ -500,13 +620,25 @@ class SlotLedger(Protocol):
         """Repair the ledger against a listing; None if it failed."""
         ...
 
+    async def sync_waiters(self, keep: Mapping[str, Waiter], since: datetime) -> None:
+        """Make the waiters `keep` plus those seen since `since` (when the
+        caller began reading who waits), best effort. One already there keeps
+        its `queued_at`."""
+        ...
+
 
 class NoopSlotLedger:
     """`JOB_STORE=none`: no Firestore, so no ledger."""
 
     enabled = False
 
-    async def acquire(self, req: SlotRequest, caps: Caps) -> SlotResult:
+    async def acquire(
+        self,
+        req: SlotRequest,
+        caps: Caps,
+        defer: Deferral,
+        timeout: float = ACQUIRE_TIMEOUT_SECONDS,
+    ) -> SlotResult:
         return SlotResult("skipped")
 
     async def release(
@@ -523,6 +655,9 @@ class NoopSlotLedger:
         vcpus_of: Callable[[str], int],
         vm_lifetime: timedelta,
     ) -> RepairResult | None:
+        return None
+
+    async def sync_waiters(self, keep: Mapping[str, Waiter], since: datetime) -> None:
         return None
 
 
@@ -546,7 +681,7 @@ async def _bounded[T](coro: Coroutine[Any, Any, T], timeout: float) -> T:
     """Await `coro` for at most `timeout` seconds. Unlike asyncio.timeout,
     the wait doesn't include the rollback a cancelled transaction runs: a
     call past its bound keeps running in the background, and may still
-    commit (holders are idempotent, and repair drops a stray one)."""
+    commit unless `transact` was told to abandon it."""
     task = asyncio.ensure_future(coro)
     try:
         done, _ = await asyncio.wait({task}, timeout=timeout)
@@ -565,6 +700,51 @@ def _keep(task: asyncio.Task[Any]) -> None:
     task.add_done_callback(_finished)
 
 
+async def transact[T](
+    client: firestore.AsyncClient,
+    fn: Callable[..., Awaitable[T]],
+    timeout: float,
+    *args: Any,
+    abandon_late: bool = False,
+) -> T:
+    """Run `fn(transaction, *args)` in a transaction, bounded. A release or a
+    repair past its bound may still land. With `abandon_late` the transaction
+    rolls back instead of committing once its caller gave up: the caller has
+    acted on "no answer" by then. Only a commit already on its way at the
+    bound can still land: a slot or a claim taken that way has no VM, and
+    repair and the reconciler's restart clean it up."""
+    gave_up = False
+    attempts = 0
+
+    async def step(transaction) -> T:
+        nonlocal attempts
+        attempts += 1
+        if attempts > 1:
+            await asyncio.sleep(random.uniform(0, RETRY_JITTER_SECONDS))
+        result = await fn(transaction, *args)
+        if gave_up and abandon_late:
+            raise TimeoutError
+        return result
+
+    async def run() -> T:
+        # The client retries ABORTED only from a commit. A read gets it too,
+        # when it waits too long for another transaction's lock.
+        while True:
+            try:
+                return await firestore.async_transactional(step)(
+                    client.transaction(max_attempts=MAX_ATTEMPTS)
+                )
+            except Aborted:
+                if gave_up or attempts >= MAX_ATTEMPTS:
+                    raise
+
+    try:
+        return await _bounded(run(), timeout)
+    except BaseException:
+        gave_up = True
+        raise
+
+
 def _holders(data: dict[str, Any]) -> dict[str, Holder]:
     raw = data.get("holders")
     if not isinstance(raw, dict):
@@ -580,6 +760,14 @@ def _released(data: dict[str, Any]) -> dict[str, Released]:
     return {n: r for n, r in parsed.items() if r is not None}
 
 
+def _waiters(data: dict[str, Any]) -> dict[str, Waiter]:
+    raw = data.get("waiters")
+    if not isinstance(raw, dict):
+        return {}
+    parsed = {str(k): waiter_from_value(v) for k, v in raw.items()}
+    return {k: w for k, w in parsed.items() if w is not None}
+
+
 def _check_version(data: dict[str, Any]) -> None:
     version = data.get("version")
     if isinstance(version, int) and version > LEDGER_VERSION:
@@ -587,12 +775,16 @@ def _check_version(data: dict[str, Any]) -> None:
 
 
 def _pool_value(
-    holders: Mapping[str, Holder], released: Mapping[str, Released], now: datetime
+    holders: Mapping[str, Holder],
+    released: Mapping[str, Released],
+    waiters: Mapping[str, Waiter],
+    now: datetime,
 ) -> dict[str, Any]:
     return {
         "version": LEDGER_VERSION,
         "holders": {n: h.to_value() for n, h in holders.items()},
         "released": {n: r.to_value() for n, r in released.items()},
+        "waiters": {k: w.to_value() for k, w in waiters.items()},
         "updated_at": now,
     }
 
@@ -608,13 +800,113 @@ def _installation_value(
     }
 
 
-def _merge(first: Outcome, second: Outcome) -> Outcome:
-    """Two levels' outcomes as one: `granted` only if neither already held
-    the VM, so a release on a later failure never frees another call's
-    slot."""
-    if first == "granted" and second == "granted":
-        return "granted"
-    return "held"
+def _ref(client: firestore.AsyncClient, doc_id: str):
+    return client.collection(CAPACITY_COLLECTION).document(doc_id)
+
+
+@dataclass(frozen=True, slots=True)
+class SlotStep:
+    """An acquire inside a transaction: the answer, and the `capacity`
+    documents to write for it."""
+
+    result: SlotResult
+    writes: tuple[tuple[str, dict[str, Any]], ...] = ()
+
+
+async def read_slot(
+    transaction,
+    client: firestore.AsyncClient,
+    req: SlotRequest,
+    caps: Caps,
+    now: datetime,
+) -> SlotStep:
+    """Decide an acquire. Only reads, so the caller can read more before
+    `write_slot`. An installation at its limit never touches the pool, and a
+    full pool leaves the installation's document as it was."""
+    writes: list[tuple[str, dict[str, Any]]] = []
+    inst: Decision | None = None
+    inst_holders: int | None = None
+    # An unlimited installation has no limit to check; repair keeps its
+    # document current for when it gets one.
+    if req.per_installation is not None:
+        doc_id = installation_doc(req.installation_id)
+        snapshot = await _ref(client, doc_id).get(transaction=transaction)
+        data = snapshot.to_dict() or {}
+        _check_version(data)
+        inst = decide(_holders(data), req, now, limit=req.per_installation)
+        inst_holders = len(inst.holders)
+        if inst.changed:
+            value = _installation_value(req.installation_id, inst.holders, now)
+            writes.append((doc_id, value))
+        if inst.outcome == "installation_full":
+            return SlotStep(
+                SlotResult(inst.outcome, installation_holders=inst_holders),
+                tuple(writes),
+            )
+    snapshot = await _ref(client, POOL_DOC).get(transaction=transaction)
+    data = snapshot.to_dict() or {}
+    _check_version(data)
+    pool = decide(
+        _holders(data),
+        req,
+        now,
+        caps=caps,
+        released=_released(data),
+        waiters=_waiters(data),
+    )
+    outcome = pool.outcome
+    if outcome == "pool_full":
+        writes.clear()
+    elif inst is not None and inst.outcome == "held":
+        # `granted` only if neither level held the VM, so a release on a
+        # later failure never frees another call's slot.
+        outcome = "held"
+    if pool.changed:
+        value = _pool_value(pool.holders, pool.released, pool.waiters, now)
+        writes.append((POOL_DOC, value))
+    vms, vcpus = _counted(pool.holders, pool.released, now)
+    return SlotStep(
+        SlotResult(
+            outcome, holders=vms, installation_holders=inst_holders, vcpus_held=vcpus
+        ),
+        tuple(writes),
+    )
+
+
+def write_slot(transaction, client: firestore.AsyncClient, step: SlotStep) -> None:
+    for doc_id, value in step.writes:
+        transaction.set(_ref(client, doc_id), value)
+
+
+def log_decision(req: SlotRequest, result: SlotResult, started: float) -> None:
+    logger.log(
+        logging.WARNING if result.outcome == "unavailable" else logging.INFO,
+        "Slot decision",
+        extra={
+            "outcome": result.outcome,
+            "source": req.source,
+            "installation_id": req.installation_id,
+            "vm_name": req.vm_name,
+            "vcpus": req.vcpus,
+            "holders": result.holders,
+            "installation_holders": result.installation_holders,
+            "vcpus_held": result.vcpus_held,
+            "duration_ms": round((time.monotonic() - started) * 1000),
+            "error_class": result.error_class,
+        },
+    )
+
+
+def _moved_on(rec: dict[str, Any]) -> bool:
+    """A deferral must not overwrite this record: the job runs or is done,
+    or a reconciler start already made its VM."""
+    decision = rec.get("decision")
+    return (
+        isinstance(rec.get("completed"), dict)
+        or isinstance(rec.get("in_progress"), dict)
+        or rec.get("open") is False
+        or (isinstance(decision, dict) and int(decision.get("start") or 0) >= 1)
+    )
 
 
 class FirestoreSlotLedger:
@@ -625,109 +917,111 @@ class FirestoreSlotLedger:
 
     def __init__(self, client: firestore.AsyncClient):
         self._client = client
+        # One acquire at a time per document in this process. Transactions
+        # that read the same document at once block each other's commits.
+        self._gates: dict[str, asyncio.Lock] = {}
+
+    def _gate(self, doc_id: str) -> asyncio.Lock:
+        return self._gates.setdefault(doc_id, asyncio.Lock())
 
     def _ref(self, doc_id: str):
-        return self._client.collection(CAPACITY_COLLECTION).document(doc_id)
+        return _ref(self._client, doc_id)
 
-    async def _transact(self, fn, *args):
-        transaction = self._client.transaction(max_attempts=MAX_ATTEMPTS)
-        return await firestore.async_transactional(fn)(transaction, *args)
-
-    async def acquire(self, req: SlotRequest, caps: Caps) -> SlotResult:
+    async def acquire(
+        self,
+        req: SlotRequest,
+        caps: Caps,
+        defer: Deferral,
+        timeout: float = ACQUIRE_TIMEOUT_SECONDS,
+    ) -> SlotResult:
         started = time.monotonic()
         try:
-            result = await _bounded(self._acquire(req, caps), ACQUIRE_TIMEOUT_SECONDS)
+            # Bounds the wait for a turn too.
+            async with asyncio.timeout(timeout):
+                result = await self._acquire(req, caps, defer, timeout)
         except Exception as exc:  # noqa: BLE001
             result = SlotResult("unavailable", error_class=type(exc).__name__)
-        level = logging.WARNING if result.outcome == "unavailable" else logging.INFO
-        logger.log(
-            level,
-            "Slot decision",
-            extra={
-                "outcome": result.outcome,
-                "source": req.source,
-                "installation_id": req.installation_id,
-                "vm_name": req.vm_name,
-                "vcpus": req.vcpus,
-                "holders": result.holders,
-                "installation_holders": result.installation_holders,
-                "vcpus_held": result.vcpus_held,
-                "duration_ms": round((time.monotonic() - started) * 1000),
-                "error_class": result.error_class,
-            },
-        )
+        log_decision(req, result, started)
         return result
 
-    async def _acquire(self, req: SlotRequest, caps: Caps) -> SlotResult:
-        now = datetime.now(UTC)
-        # An unlimited installation has no limit to check; repair keeps its
-        # document current for when it gets one.
-        inst_outcome: Outcome | None = None
-        inst_holders: int | None = None
-        if req.per_installation is not None:
-            inst_outcome, inst_holders = await self._transact(
-                self._installation_step, req, now
-            )
-            if inst_outcome not in ("granted", "held"):
-                return SlotResult(inst_outcome, installation_holders=inst_holders)
-        outcome, holders, vcpus = await self._transact(self._pool_step, req, caps, now)
-        if outcome == "pool_full":
-            if inst_outcome == "granted":
-                # Give the installation its slot back now, not at repair.
-                await self._transact(self._drop_installation_holder, req)
-        elif inst_outcome is not None:
-            outcome = _merge(inst_outcome, outcome)
-        return SlotResult(
-            outcome,
-            holders=holders,
-            installation_holders=inst_holders,
-            vcpus_held=vcpus,
+    async def _acquire(
+        self, req: SlotRequest, caps: Caps, defer: Deferral, timeout: float
+    ) -> SlotResult:
+        async def decide_slot() -> SlotResult:
+            async with self._gate(POOL_DOC):
+                return await transact(
+                    self._client,
+                    self._acquire_step,
+                    timeout,
+                    req,
+                    caps,
+                    defer,
+                    abandon_late=True,
+                )
+
+        if req.per_installation is None:
+            return await decide_slot()
+        async with self._gate(installation_doc(req.installation_id)):
+            full = await self._installation_full(req)
+            if full is None:
+                return await decide_slot()
+        # Only the job's own record left to write: no need to hold up others.
+        return await transact(
+            self._client, self._defer_step, timeout, full, defer, abandon_late=True
         )
 
-    async def _installation_step(
-        self, transaction, req: SlotRequest, now: datetime
-    ) -> tuple[Outcome, int]:
-        ref = self._ref(installation_doc(req.installation_id))
-        data = (await ref.get(transaction=transaction)).to_dict() or {}
+    async def _installation_full(self, req: SlotRequest) -> SlotStep | None:
+        """The answer for an installation at its limit, from a plain read: a
+        burst past the limit then takes no lock on the document its own
+        grants need. None if the transaction has to decide, or has expired
+        holders to drop."""
+        snapshot = await self._ref(installation_doc(req.installation_id)).get()
+        data = snapshot.to_dict() or {}
         _check_version(data)
-        decision = decide(_holders(data), req, now, limit=req.per_installation)
-        if decision.changed:
-            transaction.set(
-                ref,
-                _installation_value(req.installation_id, decision.holders, now),
-            )
-        return decision.outcome, len(decision.holders)
+        inst = decide(
+            _holders(data), req, datetime.now(UTC), limit=req.per_installation
+        )
+        if inst.outcome != "installation_full" or inst.changed:
+            return None
+        return SlotStep(
+            SlotResult(inst.outcome, installation_holders=len(inst.holders))
+        )
 
-    async def _pool_step(
-        self, transaction, req: SlotRequest, caps: Caps, now: datetime
-    ) -> tuple[Outcome, int, int]:
-        ref = self._ref(POOL_DOC)
-        data = (await ref.get(transaction=transaction)).to_dict() or {}
-        _check_version(data)
-        decision = decide(_holders(data), req, now, caps=caps, released=_released(data))
-        if decision.changed:
-            transaction.set(ref, _pool_value(decision.holders, decision.released, now))
-        vms, vcpus = _counted(decision.holders, decision.released, now)
-        return decision.outcome, vms, vcpus
+    async def _acquire_step(
+        self, transaction, req: SlotRequest, caps: Caps, defer: Deferral
+    ) -> SlotResult:
+        now = datetime.now(UTC)
+        step = await read_slot(transaction, self._client, req, caps, now)
+        if step.result.outcome not in ("installation_full", "pool_full"):
+            write_slot(transaction, self._client, step)
+            return step.result
+        return await self._defer_step(transaction, step, defer)
 
-    async def _drop_installation_holder(self, transaction, req: SlotRequest) -> None:
-        ref = self._ref(installation_doc(req.installation_id))
-        data = (await ref.get(transaction=transaction)).to_dict() or {}
-        _check_version(data)
-        holders = _holders(data)
-        if holders.pop(req.vm_name, None) is not None:
-            transaction.set(
-                ref,
-                _installation_value(req.installation_id, holders, datetime.now(UTC)),
-            )
+    async def _defer_step(
+        self, transaction, step: SlotStep, defer: Deferral
+    ) -> SlotResult:
+        job_ref = self._client.collection(defer.collection).document(defer.key)
+        snapshot = await job_ref.get(transaction=transaction)
+        if _moved_on(snapshot.to_dict() or {}):
+            return replace(step.result, outcome="moved_on")
+        write_slot(transaction, self._client, step)
+        # Merged: creates the record if the webhook's own create failed.
+        transaction.set(
+            job_ref, defer.fields(step.result, datetime.now(UTC)), merge=True
+        )
+        return step.result
 
     async def release(
         self, vm_name: str, installation_id: int, *, owned: bool = False
     ) -> None:
         try:
-            await _bounded(
-                self._transact(self._release_step, vm_name, installation_id, owned),
+            await transact(
+                self._client,
+                self._release_step,
                 RELEASE_TIMEOUT_SECONDS,
+                vm_name,
+                installation_id,
+                owned,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -753,6 +1047,7 @@ class FirestoreSlotLedger:
             _holders(pool_data),
             _released(pool_data),
             {installation_id: _holders(inst_data)},
+            _waiters(pool_data),
         )
         inst_changed, pool_changed = release(
             ledger, vm_name, installation_id, now, owned=owned
@@ -765,7 +1060,10 @@ class FirestoreSlotLedger:
                 ),
             )
         if pool_changed:
-            transaction.set(pool_ref, _pool_value(ledger.pool, ledger.released, now))
+            transaction.set(
+                pool_ref,
+                _pool_value(ledger.pool, ledger.released, ledger.waiters, now),
+            )
 
     async def apply_repair(
         self,
@@ -778,11 +1076,15 @@ class FirestoreSlotLedger:
     ) -> RepairResult | None:
         started = time.monotonic()
         try:
-            plan = await _bounded(
-                self._transact(
-                    self._repair_step, vms, deleted, listed_at, vcpus_of, vm_lifetime
-                ),
+            plan = await transact(
+                self._client,
+                self._repair_step,
                 REPAIR_TIMEOUT_SECONDS,
+                vms,
+                deleted,
+                listed_at,
+                vcpus_of,
+                vm_lifetime,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -792,7 +1094,12 @@ class FirestoreSlotLedger:
         vms_held, vcpus_held = _counted(
             plan.ledger.pool, plan.ledger.released, datetime.now(UTC)
         )
-        result = RepairResult(len(plan.ledger.pool), plan.dropped, plan.adopted)
+        result = RepairResult(
+            len(plan.ledger.pool),
+            plan.dropped,
+            plan.adopted,
+            {iid: len(held) for iid, held in plan.ledger.installations.items()},
+        )
         logger.info(
             "Slot repair",
             extra={
@@ -828,6 +1135,7 @@ class FirestoreSlotLedger:
             if snap.id == POOL_DOC:
                 ledger.pool = _holders(data)
                 ledger.released = _released(data)
+                ledger.waiters = _waiters(data)
             elif snap.id.startswith("inst-") and snap.id[5:].isdigit():
                 ledger.installations[int(snap.id[5:])] = _holders(data)
         plan = repair(
@@ -849,9 +1157,45 @@ class FirestoreSlotLedger:
         if plan.pool_changed:
             transaction.set(
                 self._ref(POOL_DOC),
-                _pool_value(plan.ledger.pool, plan.ledger.released, now),
+                _pool_value(
+                    plan.ledger.pool, plan.ledger.released, plan.ledger.waiters, now
+                ),
             )
         return plan
+
+    async def sync_waiters(self, keep: Mapping[str, Waiter], since: datetime) -> None:
+        try:
+            await transact(
+                self._client, self._sync_step, RELEASE_TIMEOUT_SECONDS, keep, since
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Slot waiters sync failed", extra={"error_class": type(exc).__name__}
+            )
+
+    async def _sync_step(
+        self, transaction, keep: Mapping[str, Waiter], since: datetime
+    ) -> None:
+        now = datetime.now(UTC)
+        ref = self._ref(POOL_DOC)
+        data = (await ref.get(transaction=transaction)).to_dict() or {}
+        _check_version(data)
+        holders = _holders(data)
+        # Jobs that got a slot after the caller read them as waiting. Only
+        # recent ones: a waiting job's earlier VM, which another job took,
+        # still holds a slot under its key.
+        started = {
+            holder.job_key
+            for holder in holders.values()
+            if holder.at is not None and holder.at >= since
+        }
+        old = _waiters(data)
+        new = {key: waiter for key, waiter in old.items() if waiter.seen_at >= since}
+        for key, place in keep.items():
+            if key not in started:
+                new[key] = replace(old.get(key, place), seen_at=now)
+        if new != old:
+            transaction.set(ref, _pool_value(holders, _released(data), new, now))
 
 
 _ledger: SlotLedger = NoopSlotLedger()

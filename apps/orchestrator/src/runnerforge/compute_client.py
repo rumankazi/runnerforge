@@ -938,40 +938,10 @@ async def list_runnerforge_vms(
         return valid_vms
 
 
-# Statuses that hold a slot under a concurrency limit (ADR-019): not VMs being
-# stopped or deleted.
+# A VM that can still run a job: not one being stopped or deleted. What holds a
+# slot is the ledger's business (slots.repair), and that includes TERMINATED
+# VMs until they are deleted.
 ACTIVE_STATUSES = frozenset({"PROVISIONING", "STAGING", "RUNNING"})
-
-
-# On the `queued` path: a slow list fails the check (and admits) instead of
-# eating GitHub's 10 s.
-ACTIVE_VMS_TIMEOUT_SECONDS = 2.0
-
-
-async def active_vm_names(
-    installation_id: int, zone: str = GCP_ZONE, project_id: str | None = None
-) -> set[str]:
-    """Names of the installation's RunnerForge VMs that count against its
-    limit."""
-    project_id = project_id or RUNNER_VM_PROJECT_ID
-    assert _compute_client is not None
-    with tracer.start_as_current_span("compute.active_vm_names") as span:
-        span.set_attribute("installation_id", installation_id)
-        client = _compute_client
-        request = compute_v1.ListInstancesRequest()
-        request.zone = zone
-        request.project = project_id
-        request.filter = (
-            f"labels.runner=runnerforge AND labels.installation_id={installation_id}"
-        )
-        instances = await asyncio.to_thread(
-            lambda: list(
-                client.list(request=request, timeout=ACTIVE_VMS_TIMEOUT_SECONDS)
-            )
-        )
-        names = {i.name for i in instances if i.status in ACTIVE_STATUSES}
-        span.set_attribute("result_count", len(names))
-        return names
 
 
 # --- serial logging off at job start (ADR-020) ---

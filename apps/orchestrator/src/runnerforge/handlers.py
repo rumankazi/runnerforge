@@ -1,5 +1,5 @@
-import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -16,11 +16,9 @@ from opentelemetry.trace import (
 
 from runnerforge.admission import ALLOWLISTED, Admission, exceeds_size, vm_settings
 from runnerforge.compute_client import (
-    ACTIVE_VMS_TIMEOUT_SECONDS,
     GITHUB_REPO_URL_PREFIX,
     OperationHandle,
     PreemptionCheckRequest,
-    active_vm_names,
     create_vm,
     delete_vm,
     get_vm_by_name,
@@ -30,7 +28,7 @@ from runnerforge.compute_client import (
     machine_type_vcpus,
     turn_off_serial_logging,
 )
-from runnerforge.config import STARTUP_SCRIPT
+from runnerforge.config import MAX_TOTAL_VCPUS, MAX_TOTAL_VMS, STARTUP_SCRIPT
 from runnerforge.github_client import get_installation_token, get_registration_token
 from runnerforge.job_store import (
     CreateResult,
@@ -39,20 +37,37 @@ from runnerforge.job_store import (
     base_fields,
     get_job_store,
     job_key,
+    slot_deferral,
 )
 from runnerforge.machine_policy import MachinePolicyError, resolve_labels
 from runnerforge.models import RunnerForgeVmLabels, WorkflowJobEvent
 from runnerforge.slots import (
+    ACQUIRE_TIMEOUT_SECONDS,
     EXPIRY_SLACK,
-    NO_CAPS,
-    Outcome,
+    Caps,
+    Deferral,
     SlotRequest,
+    SlotResult,
     get_slot_ledger,
     machine_vcpus,
 )
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
+
+CAPS = Caps(max_total_vms=MAX_TOTAL_VMS, max_total_vcpus=MAX_TOTAL_VCPUS)
+# What a `queued` webhook may spend on Firestore before its slot is decided:
+# GitHub gives up after 10 s, and the tokens and the GCE insert come after.
+# Whatever the registry and the record took comes off the slot's bound.
+FIRESTORE_BUDGET_SECONDS = 5.0
+MIN_SLOT_TIMEOUT_SECONDS = 1.0
+
+
+def slots_fail_open(admission: Admission, caps: Caps) -> bool:
+    """Whether a job runs when the slot ledger can't answer: only the
+    allow-listed owner's, and only without global caps. Not every unlimited
+    installation: an approved tenant can be unlimited too."""
+    return admission.reason == "allowlisted" and not caps.enabled
 
 
 def _webhook_span_context(
@@ -99,6 +114,11 @@ def _log_queued_outcome(
     if reason is not None:
         extra["reason"] = reason
     logger.info("Queued webhook outcome", extra=extra)
+
+
+def _log_deferred(reason: str, **counts: int | None) -> None:
+    logger.info("Job deferred", extra={"reason": reason, **counts})
+    _log_queued_outcome("deferred", reason)
 
 
 async def _record_errored(
@@ -194,8 +214,12 @@ async def submit_runner_vm(
 
 
 async def handle_queued(
-    event: WorkflowJobEvent, received_at: float, admission: Admission = ALLOWLISTED
+    event: WorkflowJobEvent,
+    received_at: float,
+    admission: Admission = ALLOWLISTED,
+    firestore_seconds: float = 0.0,
 ) -> OperationHandle | None:
+    """`firestore_seconds`: what this request already spent on Firestore."""
     # Anchor on the outer (auto-instrumented `POST /webhook`) server span —
     # captured BEFORE we enter our own span. handle_in_progress later parents
     # under this same anchor, so it renders as a sibling of handle_queued
@@ -215,17 +239,32 @@ async def handle_queued(
 
         # Job record (ADR-018). Every store call is bounded and fails open.
         # Installations never approved get none (ADR-019).
-        store = get_job_store() if admission.record else NoopJobStore()
+        job_store = get_job_store() if admission.record else NoopJobStore()
+        store = job_store
         key = job_key(
             event.workflow_job.run_id,
             event.workflow_job.id,
             event.workflow_job.run_attempt,
         )
         base = base_fields(event, received_at)
+        # Needs a slot, so until this webhook decides, its record says it
+        # waits for one: if Firestore fails from here on, the reconciler still
+        # starts the job. It leaves a deferral this recent alone.
+        provisional = admission.admitted and not slots_fail_open(admission, CAPS)
+        initial = dict(base)
+        if provisional:
+            initial["decision"] = {
+                "kind": "deferred",
+                "reason": "slots_unavailable",
+                "at": datetime.now(UTC),
+                "source": "webhook",
+            }
         # A closed record means `completed` arrived before this `queued`
         # (reordered or redelivered): a VM now would only sit idle. No decision
         # is written, because that would reopen the record.
-        created = await store.create_if_absent(key, base)
+        create_started = time.monotonic()
+        created = await store.create_if_absent(key, initial)
+        firestore_seconds += time.monotonic() - create_started
         if created is CreateResult.EXISTS_CLOSED:
             logger.info("Skipping VM: job already completed")
             _log_queued_outcome("already_completed")
@@ -233,7 +272,8 @@ async def handle_queued(
         if created is CreateResult.UNKNOWN:
             # The store just failed or timed out (or is off): skip this
             # request's other writes, so a degraded store costs one 2 s bound
-            # per webhook, not several. The reconciler fills what it can.
+            # per webhook, not several. The reconciler fills what it can. A
+            # tenant's slot, and its deferral, are still asked for below.
             store = NoopJobStore()
 
         if not admission.admitted:
@@ -271,90 +311,101 @@ async def handle_queued(
         span.set_attribute("policy.machine_type", policy.machine_type)
         installation_id = event.installation.id
         vm_name = f"runnerforge-{event.workflow_job.run_id}-{event.workflow_job.id}-{event.workflow_job.run_attempt}"
-        spot, max_run_duration = vm_settings(policy, admission.limits)
-        deferral_unrecorded = False
         limits = admission.limits
-        if limits is not None:
-            if exceeds_size(policy, limits):
-                logger.warning(
-                    "Limit rejected",
-                    extra={
-                        "reason": "limit_size",
-                        "machine_type": policy.machine_type,
-                        "max_size": limits.max_size,
-                    },
-                )
-                await store.record_fact(
-                    key,
-                    base,
-                    "decision",
-                    {
-                        "kind": "rejected",
-                        "reason": "limit_size",
-                        "machine_type": policy.machine_type,
-                    },
-                )
-                _log_queued_outcome("rejected", "limit_size")
-                return None
-            try:
-                # to_thread can't be cancelled, so the list has its own
-                # timeout too; this bounds the wait either way.
-                async with asyncio.timeout(ACTIVE_VMS_TIMEOUT_SECONDS + 1):
-                    names = await active_vm_names(installation_id)
-            except Exception as exc:  # noqa: BLE001
-                # Limits are soft and GCE quotas are the backstop: admit.
-                logger.warning(
-                    "Concurrency check failed, admitting",
-                    extra={"error_class": type(exc).__name__},
-                )
-                names = set()
-            # A redelivered `queued` finds its own VM: that's a duplicate for
-            # create_vm to report, not a reason to defer.
-            active = len(names - {vm_name})
-            if vm_name not in names and active >= limits.max_concurrent_vms:
-                deferred = await store.record_fact(
-                    key,
-                    base,
-                    "decision",
-                    {
-                        "kind": "deferred",
-                        "reason": "limit_concurrency",
-                        "active_vms": active,
-                        "machine_type": policy.machine_type,
-                        "spot": spot,
-                    },
-                )
-                if deferred:
-                    # The reconciler starts it when a slot frees (ADR-019).
-                    logger.info("Job deferred", extra={"active_vms": active})
-                    _log_queued_outcome("deferred", "limit_concurrency")
-                    return None
-                # A deferral nobody recorded would be lost silently.
-                logger.warning(
-                    "Deferral not recorded, admitting", extra={"active_vms": active}
-                )
-                deferral_unrecorded = True
+        spot, max_run_duration = vm_settings(policy, limits)
+        vcpus = machine_vcpus(
+            policy.machine_type, machine_type_vcpus(policy.machine_type)
+        )
+        if (limits is not None and exceeds_size(policy, limits)) or CAPS.too_big(vcpus):
+            logger.warning(
+                "Limit rejected",
+                extra={
+                    "reason": "limit_size",
+                    "machine_type": policy.machine_type,
+                    "max_size": None if limits is None else limits.max_size,
+                },
+            )
+            await store.record_fact(
+                key,
+                base,
+                "decision",
+                {
+                    "kind": "rejected",
+                    "reason": "limit_size",
+                    "machine_type": policy.machine_type,
+                },
+            )
+            _log_queued_outcome("rejected", "limit_size")
+            return None
         span.set_attribute("policy.spot", spot)
         ledger = get_slot_ledger()
+        fail_open = slots_fail_open(admission, CAPS)
+        deferral = {
+            "kind": "deferred",
+            "machine_type": policy.machine_type,
+            "spot": spot,
+        }
+        # A redelivered `queued` holds its slot already: that's a duplicate
+        # for create_vm to report, not a reason to defer.
         slot = await _acquire_slot(
             SlotRequest(
                 vm_name,
                 installation_id,
                 key,
-                machine_vcpus(
-                    policy.machine_type, machine_type_vcpus(policy.machine_type)
-                ),
+                vcpus,
                 None if limits is None else limits.max_concurrent_vms,
                 datetime.now(UTC) + max_run_duration + EXPIRY_SLACK,
                 "webhook",
+                base["queued_at"],
             ),
+            slot_deferral(key, base, deferral),
+            fail_open=fail_open,
             store_degraded=created is CreateResult.UNKNOWN,
+            timeout=min(
+                ACQUIRE_TIMEOUT_SECONDS,
+                max(
+                    FIRESTORE_BUDGET_SECONDS - firestore_seconds,
+                    MIN_SLOT_TIMEOUT_SECONDS,
+                ),
+            ),
         )
+        # Deferred: the reconciler starts it when a slot frees (ADR-019). The
+        # ledger wrote the record with its decision.
+        if slot.outcome == "installation_full":
+            active = slot.installation_holders
+            _log_deferred("limit_concurrency", active_vms=active)
+            return None
+        if slot.outcome == "pool_full":
+            _log_deferred("pool_full")
+            return None
+        if slot.outcome == "moved_on":
+            logger.info("Skipping VM: job moved on")
+            _log_queued_outcome("already_completed", "moved_on")
+            return None
+        if slot.outcome in ("unavailable", "skipped") and not fail_open:
+            # No slot, no VM. The record is written on its own, with its own
+            # bound, whatever this request already spent: it is what keeps
+            # the job from being lost.
+            recorded = await job_store.record_fact(
+                key, base, "decision", {**deferral, "reason": "slots_unavailable"}
+            )
+            # A record this request created says so already.
+            if recorded or created is CreateResult.CREATED:
+                _log_deferred("slots_unavailable")
+                return None
+            # As far as we know, no record says the job waits, so nothing may
+            # ever start it. (The reconciler does if the create landed late.)
+            logger.warning("Deferral not recorded, rejecting")
+            _log_queued_outcome("rejected", "slots_unavailable")
+            return None
+        # Only the owner's: its VM runs without a holder until repair adopts it.
+        # `skipped` with a ledger: the store had already failed this request.
+        slot_unrecorded = ledger.enabled and slot.outcome in ("unavailable", "skipped")
 
         async def record_errored(stage: Literal["token", "gce_insert"], exc) -> None:
             # Still a 500 with no outcome line; the record says why.
             await _record_errored(store, key, base, stage, exc)
-            if stage == "token" and slot == "granted":
+            if stage == "token" and slot.outcome == "granted":
                 # No VM was made. A `gce_insert` error keeps the slot: GCE may
                 # have made it anyway, and repair drops the slot if not.
                 await ledger.release(vm_name, installation_id, owned=True)
@@ -385,28 +436,34 @@ async def handle_queued(
             "machine_type": policy.machine_type,
             "spot": spot,
         }
-        if deferral_unrecorded:
-            decision["deferral_unrecorded"] = True
+        if provisional:
+            decision["reason"] = None  # facts merge: clear the deferral's
+        if slot_unrecorded:
+            decision["slot_unrecorded"] = True
         await store.record_fact(key, base, "decision", decision)
-        _log_queued_outcome(
-            kind, "deferral_unrecorded" if deferral_unrecorded else None
-        )
+        _log_queued_outcome(kind, "slot_unrecorded" if slot_unrecorded else None)
         if operation is None:
             return None
         # The watcher records the `vm` fact with these.
         return replace(operation, job_key=key, job_base=base)
 
 
-async def _acquire_slot(req: SlotRequest, *, store_degraded: bool) -> Outcome:
-    """Take a slot for the VM about to be made (ADR-020 step 5). Release 1 is
-    shadow mode: the outcome is logged and released on failure, never acted
-    on, and the GCE count above still enforces limits."""
+async def _acquire_slot(
+    req: SlotRequest,
+    defer: Deferral,
+    *,
+    fail_open: bool,
+    store_degraded: bool,
+    timeout: float,
+) -> SlotResult:
+    """Take a slot for the VM about to be made (ADR-020 step 5)."""
     ledger = get_slot_ledger()
     if not ledger.enabled:
-        return "skipped"  # JOB_STORE=none: no ledger
-    if store_degraded:
-        # Firestore just failed or timed out for this request: don't spend
-        # another bound on it. The next repair adopts the VM.
+        return SlotResult("skipped")  # JOB_STORE=none: no ledger
+    if store_degraded and fail_open:
+        # Firestore just failed or timed out for this request, and the job
+        # runs whatever the ledger says: don't spend another bound on it. The
+        # next repair adopts the VM.
         logger.info(
             "Slot decision",
             extra={
@@ -417,8 +474,8 @@ async def _acquire_slot(req: SlotRequest, *, store_degraded: bool) -> Outcome:
                 "reason": "store_unavailable",
             },
         )
-        return "skipped"
-    return (await ledger.acquire(req, NO_CAPS)).outcome
+        return SlotResult("skipped")
+    return await ledger.acquire(req, CAPS, defer, timeout)
 
 
 async def _runner_vm(

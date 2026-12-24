@@ -1,10 +1,17 @@
 """Where runner VMs go (ADR-020): the VM project, subnetwork and account."""
 
 import logging
+import os
+import subprocess
+import sys
 
 import pytest
 
-from runnerforge.config import validate_runner_vm_config
+from runnerforge.config import (
+    parse_cap,
+    validate_caps,
+    validate_runner_vm_config,
+)
 
 CONTROL = "runnerforge"
 POOL = "runnerforge-pool"
@@ -79,3 +86,86 @@ def test_another_project_without_a_subnetwork_warns(caplog):
         "default network"
     )
     assert [r.message for r in caplog.records] == warnings
+
+
+# --- global caps (ADR-020 step 5) ---
+
+
+@pytest.mark.parametrize(("value", "cap"), [("0", 0), (" 10 ", 10)])
+def test_parse_cap(value, cap):
+    assert parse_cap("MAX_TOTAL_VMS", value) == cap
+
+
+@pytest.mark.parametrize("value", ["", "-1", "ten", "1.5", "1_0"])
+def test_parse_cap_rejects_anything_else(value):
+    with pytest.raises(ValueError, match="MAX_TOTAL_VMS must be"):
+        parse_cap("MAX_TOTAL_VMS", value)
+
+
+@pytest.mark.parametrize(("vms", "vcpus"), [(0, 0), (10, 0), (0, 32)])
+def test_a_foreign_vm_project_needs_both_caps(vms, vcpus):
+    with pytest.raises(ValueError, match="must both be set"):
+        validate_caps(CONTROL, POOL, "registry", "firestore", vms, vcpus)
+    validate_caps(CONTROL, POOL, "registry", "firestore", 10, 32)
+
+
+@pytest.mark.parametrize(
+    ("admission", "job_store"), [("allowlist", "firestore"), ("registry", "none")]
+)
+@pytest.mark.parametrize(("vms", "vcpus"), [(10, 0), (0, 32)])
+def test_caps_need_registry_admission_and_firestore(admission, job_store, vms, vcpus):
+    with pytest.raises(ValueError, match="need ADMISSION=registry"):
+        validate_caps(CONTROL, CONTROL, admission, job_store, vms, vcpus)
+
+
+def test_caps_off_in_the_control_project_is_fine():
+    validate_caps(CONTROL, CONTROL, "allowlist", "none", 0, 0)
+
+
+def _import_handlers(**env: str) -> subprocess.CompletedProcess[str]:
+    """Import the app's caps as a deploy would: from its environment."""
+    script = (
+        "from runnerforge.handlers import CAPS; "
+        "print(CAPS.max_total_vms, CAPS.max_total_vcpus)"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            **os.environ,
+            "ADMISSION": "registry",
+            "JOB_STORE": "firestore",
+            "MAX_TOTAL_VMS": "0",
+            "MAX_TOTAL_VCPUS": "0",
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_environment_sets_the_enforced_caps():
+    result = _import_handlers(MAX_TOTAL_VMS="10", MAX_TOTAL_VCPUS="32")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["10", "32"]
+
+
+@pytest.mark.parametrize(
+    ("env", "error"),
+    [
+        (
+            {
+                "RUNNER_VM_PROJECT_ID": POOL,
+                "RUNNER_VM_SUBNETWORK": SUBNET,
+                "RUNNER_VM_SA_EMAIL": "",
+            },
+            "must both be set",
+        ),
+        ({"MAX_TOTAL_VMS": "10", "JOB_STORE": "none"}, "need ADMISSION=registry"),
+    ],
+    ids=["pool-project-without-caps", "caps-without-a-ledger"],
+)
+def test_a_bad_deploy_fails_at_startup(env, error):
+    result = _import_handlers(**env)
+    assert result.returncode != 0
+    assert error in result.stderr
