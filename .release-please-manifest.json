@@ -1,5 +1,5 @@
 {
   "apps/orchestrator": "0.32.0",
-  "apps/web": "1.16.0",
+  "apps/web": "1.17.0",
   "infra/packer": "0.6.0"
 }

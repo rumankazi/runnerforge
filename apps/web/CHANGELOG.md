@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.17.0](https://github.com/rumankazi/runnerforge/compare/web-v1.16.0...web-v1.17.0) (2026-12-24)
+
+
+### Features
+
+* **orchestrator:** enforce runner limits with the slot ledger ([#452](https://github.com/rumankazi/runnerforge/issues/452)) ([61aa479](https://github.com/rumankazi/runnerforge/commit/61aa4795b1c1607d30f0be35eb2a66b6191125bf))
+
 ## [1.16.0](https://github.com/rumankazi/runnerforge/compare/web-v1.15.0...web-v1.16.0) (2026-12-24)
 
 
