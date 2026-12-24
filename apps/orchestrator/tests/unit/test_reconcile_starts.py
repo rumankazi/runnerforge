@@ -1181,8 +1181,9 @@ async def test_waiters_are_not_synced_once_the_ledger_failed(world, monkeypatch)
 
 
 @pytest.mark.parametrize("started", [False, True])
-async def test_waiters_keep_their_places_after_an_error(world, monkeypatch, started):
-    """Only a job whose start was claimed leaves the queue."""
+async def test_places_after_an_error(world, monkeypatch, started):
+    """GitHub calls that fail could fail on every run, so those jobs mustn't
+    hold room. After an error past the claim, the others keep their places."""
     monkeypatch.setattr(reconcile, "CAPS", CAPS)
     broken = world.submit if started else world.job
     broken.side_effect = RuntimeError("down")
@@ -1191,7 +1192,24 @@ async def test_waiters_keep_their_places_after_an_error(world, monkeypatch, star
     await run_reconcile(NOW)
 
     [(keep, _)] = world.ledger.synced
-    assert set(keep) == ({_key(2)} if started else {_key(1), _key(2)})
+    assert set(keep) == ({_key(2)} if started else set())
+
+
+@pytest.mark.parametrize("failed", ["records", "admission", "listing"])
+async def test_a_failed_read_leaves_the_waiters_alone(world, monkeypatch, failed):
+    """Who waits isn't known, so a sync would drop those jobs' places."""
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.store.by_installation[IID] = [_deferred(1)]
+    if failed == "records":
+        world.store.by_installation[IID] = None
+    elif failed == "admission":
+        world.admission[IID] = Admission(False, "registry_unavailable")
+    else:
+        world.registry.rows = None
+
+    await run_reconcile(NOW)
+
+    assert world.ledger.synced == []
 
 
 async def test_jobs_that_cant_start_hold_no_room(world, monkeypatch):

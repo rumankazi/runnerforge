@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from google.api_core.exceptions import Aborted
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -128,7 +129,8 @@ class FakeJobStore:
         self.patches: list[tuple[str, dict]] = []
         # Capacity pass (ADR-019): open records per installation, the
         # installations queried, and the starts claimed.
-        self.by_installation: dict[int, list[tuple[str, dict]]] = {}
+        # None instead of a list: that read fails.
+        self.by_installation: dict[int, list[tuple[str, dict]] | None] = {}
         self.queried: list[int] = []
         self.claims: list[tuple] = []
         # What each claim answers, in turn; past the last, "claimed".
@@ -165,7 +167,8 @@ class FakeJobStore:
 
     async def list_open_by_installation(self, installation_id, limit):
         self.queried.append(installation_id)
-        return self.by_installation.get(installation_id, [])[:limit]
+        recs = self.by_installation.get(installation_id, [])
+        return None if recs is None else recs[:limit]
 
     async def claim_start(
         self, key, expected_start, decision, next_check_at, slot, caps
@@ -174,7 +177,9 @@ class FakeJobStore:
 
         self.slots.append((slot, caps))
         outcome = self.claim_results.pop(0) if self.claim_results else "claimed"
-        records = {k: r for recs in self.by_installation.values() for k, r in recs}
+        records = {
+            k: r for recs in self.by_installation.values() for k, r in recs or []
+        }
         if outcome == "claimed" and not claimable(records.get(key, {}), expected_start):
             outcome = "moved_on"
         if outcome != "claimed":
@@ -344,9 +349,12 @@ class FakeDb:
         self.collections = {"capacity": self.docs, "jobs": self.jobs}
         self.versions: dict[tuple, int] = {}
         self.transactions: list[_Transaction] = []
-        # Every document read, in order.
+        # Every document read in a transaction, in order, and outside one.
         self.read_paths: list[tuple] = []
+        self.plain_reads: list[tuple] = []
         self.fail: Exception | None = None
+        # How many of the next reads in a transaction lose to another's lock.
+        self.aborted_reads = 0
         self.delay = 0.0
 
     def collection(self, name):
@@ -358,12 +366,17 @@ class FakeDb:
         return transaction
 
     async def read(self, transaction, path):
-        assert transaction is not None
-        assert not transaction.writes, "Firestore refuses a read after a write"
         # Always yields, so concurrent transactions interleave.
         await asyncio.sleep(self.delay)
         if self.fail is not None:
             raise self.fail
+        if transaction is None:
+            self.plain_reads.append(path)
+            return copy.deepcopy(self.collections[path[0]].get(path[1]))
+        assert not transaction.writes, "Firestore refuses a read after a write"
+        if self.aborted_reads > 0:
+            self.aborted_reads -= 1
+            raise Aborted("Transaction lock timeout")
         self.read_paths.append(path)
         transaction.reads[path] = self.versions.get(path, 0)
         return copy.deepcopy(self.collections[path[0]].get(path[1]))

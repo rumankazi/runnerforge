@@ -30,6 +30,7 @@ parameters. Every Firestore call is bounded (`_bounded`) and never raises.
 
 import asyncio
 import logging
+import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
@@ -37,6 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
+from google.api_core.exceptions import Aborted
 from google.cloud import firestore
 
 from runnerforge.models import VmInfo
@@ -74,6 +76,9 @@ RELEASE_TIMEOUT_SECONDS = 2.0
 REPAIR_TIMEOUT_SECONDS = 10.0
 # Attempts at a contended transaction; the bounds above still end the call.
 MAX_ATTEMPTS = 5
+# A retry waits a random time up to this, so transactions that collided don't
+# collide again.
+RETRY_JITTER_SECONDS = 0.1
 # A waiter nobody has seen for this long (its job was cancelled, or the
 # reconciler is down) stops holding room in the pool. The capacity pass, every
 # 5 minutes, refreshes the ones still waiting.
@@ -706,24 +711,37 @@ async def transact[T](
     repair past its bound may still land. With `abandon_late` the transaction
     rolls back instead of committing once its caller gave up: the caller has
     acted on "no answer" by then. Only a commit already on its way at the
-    bound can still land."""
+    bound can still land: a slot or a claim taken that way has no VM, and
+    repair and the reconciler's restart clean it up."""
     gave_up = False
+    attempts = 0
 
     async def step(transaction) -> T:
+        nonlocal attempts
+        attempts += 1
+        if attempts > 1:
+            await asyncio.sleep(random.uniform(0, RETRY_JITTER_SECONDS))
         result = await fn(transaction, *args)
-        if gave_up:
+        if gave_up and abandon_late:
             raise TimeoutError
         return result
 
+    async def run() -> T:
+        # The client retries ABORTED only from a commit. A read gets it too,
+        # when it waits too long for another transaction's lock.
+        while True:
+            try:
+                return await firestore.async_transactional(step)(
+                    client.transaction(max_attempts=MAX_ATTEMPTS)
+                )
+            except Aborted:
+                if gave_up or attempts >= MAX_ATTEMPTS:
+                    raise
+
     try:
-        return await _bounded(
-            firestore.async_transactional(step)(
-                client.transaction(max_attempts=MAX_ATTEMPTS)
-            ),
-            timeout,
-        )
+        return await _bounded(run(), timeout)
     except BaseException:
-        gave_up = abandon_late
+        gave_up = True
         raise
 
 
@@ -899,6 +917,12 @@ class FirestoreSlotLedger:
 
     def __init__(self, client: firestore.AsyncClient):
         self._client = client
+        # One acquire at a time per document in this process. Transactions
+        # that read the same document at once block each other's commits.
+        self._gates: dict[str, asyncio.Lock] = {}
+
+    def _gate(self, doc_id: str) -> asyncio.Lock:
+        return self._gates.setdefault(doc_id, asyncio.Lock())
 
     def _ref(self, doc_id: str):
         return _ref(self._client, doc_id)
@@ -912,19 +936,56 @@ class FirestoreSlotLedger:
     ) -> SlotResult:
         started = time.monotonic()
         try:
-            result = await transact(
-                self._client,
-                self._acquire_step,
-                timeout,
-                req,
-                caps,
-                defer,
-                abandon_late=True,
-            )
+            # Bounds the wait for a turn too.
+            async with asyncio.timeout(timeout):
+                result = await self._acquire(req, caps, defer, timeout)
         except Exception as exc:  # noqa: BLE001
             result = SlotResult("unavailable", error_class=type(exc).__name__)
         log_decision(req, result, started)
         return result
+
+    async def _acquire(
+        self, req: SlotRequest, caps: Caps, defer: Deferral, timeout: float
+    ) -> SlotResult:
+        async def decide_slot() -> SlotResult:
+            async with self._gate(POOL_DOC):
+                return await transact(
+                    self._client,
+                    self._acquire_step,
+                    timeout,
+                    req,
+                    caps,
+                    defer,
+                    abandon_late=True,
+                )
+
+        if req.per_installation is None:
+            return await decide_slot()
+        async with self._gate(installation_doc(req.installation_id)):
+            full = await self._installation_full(req)
+            if full is None:
+                return await decide_slot()
+        # Only the job's own record left to write: no need to hold up others.
+        return await transact(
+            self._client, self._defer_step, timeout, full, defer, abandon_late=True
+        )
+
+    async def _installation_full(self, req: SlotRequest) -> SlotStep | None:
+        """The answer for an installation at its limit, from a plain read: a
+        burst past the limit then takes no lock on the document its own
+        grants need. None if the transaction has to decide, or has expired
+        holders to drop."""
+        snapshot = await self._ref(installation_doc(req.installation_id)).get()
+        data = snapshot.to_dict() or {}
+        _check_version(data)
+        inst = decide(
+            _holders(data), req, datetime.now(UTC), limit=req.per_installation
+        )
+        if inst.outcome != "installation_full" or inst.changed:
+            return None
+        return SlotStep(
+            SlotResult(inst.outcome, installation_holders=len(inst.holders))
+        )
 
     async def _acquire_step(
         self, transaction, req: SlotRequest, caps: Caps, defer: Deferral
@@ -934,13 +995,20 @@ class FirestoreSlotLedger:
         if step.result.outcome not in ("installation_full", "pool_full"):
             write_slot(transaction, self._client, step)
             return step.result
+        return await self._defer_step(transaction, step, defer)
+
+    async def _defer_step(
+        self, transaction, step: SlotStep, defer: Deferral
+    ) -> SlotResult:
         job_ref = self._client.collection(defer.collection).document(defer.key)
         snapshot = await job_ref.get(transaction=transaction)
         if _moved_on(snapshot.to_dict() or {}):
             return replace(step.result, outcome="moved_on")
         write_slot(transaction, self._client, step)
         # Merged: creates the record if the webhook's own create failed.
-        transaction.set(job_ref, defer.fields(step.result, now), merge=True)
+        transaction.set(
+            job_ref, defer.fields(step.result, datetime.now(UTC)), merge=True
+        )
         return step.result
 
     async def release(

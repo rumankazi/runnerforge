@@ -84,7 +84,8 @@ every 5 minutes, a daily sweep (`sweep.py`), and a runtime cap that GCE enforces
     held and carries on. If there is no slot and the job has moved on meanwhile, the outcome is
     `already_completed` (`moved_on`).
 
-    If the ledger can't answer within 3 s (less when Firestore was already slow for this request), the job is
+    Within an instance, requests for the same installation take turns, and one already over its limit is deferred
+    without locking the installation's slots. If the ledger can't answer within 3 s, that wait included (less when Firestore was already slow for this request), the job is
     recorded `deferred` (`slots_unavailable`). A job that needs a slot is stored that way from its first write,
     until the webhook decides, so if Firestore fails in between, the reconciler still starts it. Only if none of
     these writes is known to have landed is it `rejected`, with the same reason: re-run it by hand. Only the allow-listed owner's jobs go ahead without a slot, flagged
@@ -362,7 +363,7 @@ runner with matching labels, so it works from free slots, not from decision kind
 - **Bounds:** 10 starts a run, 3 GitHub lookups per free slot, 15 s per start, one start per installation per
   round. With the pool caps on it is first come, first served over all installations instead: a full pool ends the
   pass, and the waiting jobs keep their places, so a new webhook can't take a slot they are waiting for. That goes for
-  jobs left over from the run's 10 starts too; a limited installation holds places only for its free slots. A failed start ends that installation's turn for the run; a quota or zone-capacity error ends the pass.
+  jobs left over from the run's 10 starts too; a limited installation holds places only for its free slots, and one whose GitHub or token calls fail holds none until a run without such an error. If a run can't read who is waiting, the places stay as they were. A failed start ends that installation's turn for the run; a quota or zone-capacity error ends the pass.
   A start cancelled mid-insert still holds its slot, until a repair finds no VM. `Reconcile completed` reports
   `started`.
 

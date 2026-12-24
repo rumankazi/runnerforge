@@ -318,7 +318,7 @@ async def run_reconcile(
             counts,
             errors,
             on_started,
-            rows,
+            all_rows,
             repaired,
         )
     # A started job's record changed; the batch's copy is stale.
@@ -702,6 +702,9 @@ class _Queue:
     fail_open: bool
     # Failed this run: no more starts, but its jobs still wait their turn.
     done: bool = False
+    # It failed before a start, on GitHub or a token. That may last (a 403 on
+    # every run), and its jobs mustn't hold pool room meanwhile.
+    errored: bool = False
 
     @property
     def full(self) -> bool:
@@ -731,6 +734,8 @@ class _Pass:
     # The slot ledger failed this run. Later starts don't ask it: the owner's
     # go ahead without a slot, and the rest wait for the next run.
     slots_unavailable: bool = False
+    # Some waiting jobs couldn't be read, so who waits isn't fully known.
+    unread: bool = False
     # Installations whose claim got no answer.
     failed_claims: set[int] = field(default_factory=set)
 
@@ -744,17 +749,19 @@ async def _capacity_pass(
     counts: Counter[str],
     errors: list[str],
     on_started: Callable[[OperationHandle], None] | None,
-    rows: dict[int, RegistryEntry],
+    rows: dict[int, RegistryEntry] | None,
     repaired: RepairResult | None,
 ) -> tuple[set[int], set[str]]:
     """Start VMs for jobs waiting for a free slot: deferred jobs, and jobs
     whose VM another job took or GCE never made. GitHub gives a queued job to
     any idle runner with matching labels, so this works from free slots, not
-    decision kinds.
+    decision kinds. `rows` is None if the registry listing failed.
 
     Returns the admitted installations (the batch leaves their stuck
     verdicts to this pass) and the records it started."""
     since = datetime.now(UTC)
+    unread = rows is None
+    rows = rows or {}
     run = _Pass(
         store,
         now,
@@ -768,6 +775,7 @@ async def _capacity_pass(
         {} if repaired is None else repaired.by_installation,
         {iid for iid, row in rows.items() if row.github_status == "suspended"},
         slots_unavailable=repaired is None,
+        unread=unread,
     )
     managed: set[int] = set()
     queues: list[_Queue] = []
@@ -777,6 +785,7 @@ async def _capacity_pass(
             # Unknown this run, not rejected: try again next run, and hold
             # back stuck verdicts meanwhile.
             managed.add(iid)
+            run.unread = True
             continue
         if admission.admitted:
             managed.add(iid)
@@ -787,9 +796,10 @@ async def _capacity_pass(
         logger.warning("Capacity pass paused: quota full")
     else:
         await _start_waiting(run, queues)
-    # Skipped after a ledger failure: the tenants' queues were cut short, and
-    # their jobs would lose their places. A stale waiter expires by itself.
-    if CAPS.enabled and not run.slots_unavailable:
+    # Skipped after a ledger failure or a failed read: the queues here are
+    # incomplete, and the jobs missing from them would lose their places. A
+    # stale waiter expires by itself.
+    if CAPS.enabled and not run.slots_unavailable and not run.unread:
         await get_slot_ledger().sync_waiters(_places(queues, now), since)
     return managed, run.started_keys
 
@@ -799,6 +809,8 @@ def _places(queues: list[_Queue], now: datetime) -> dict[str, Waiter]:
     A limited installation's jobs past its free slots wait for those first."""
     places: dict[str, Waiter] = {}
     for queue in queues:
+        if queue.errored:
+            continue
         mine = [
             (key, place)
             for key, rec in queue.waiting
@@ -898,6 +910,7 @@ async def _start_waiting(run: _Pass, waiting: list[_Queue]) -> None:
                 # outage would fail its next start the same way.
                 queue.done = True
                 if key not in run.started_keys:
+                    queue.errored = True
                     queue.waiting.insert(0, (key, rec))  # it still waits
                 if _out_of_capacity(e):
                     # Quota or a zone stockout: every start would fail.
@@ -906,6 +919,8 @@ async def _start_waiting(run: _Pass, waiting: list[_Queue]) -> None:
 
 async def _queue(run: _Pass, iid: int, admission: Admission) -> _Queue | None:
     recs = await run.store.list_open_by_installation(iid, PASS_RECORD_LIMIT)
+    if recs is None:
+        run.unread = True
     if not recs:
         return None
     busy = {

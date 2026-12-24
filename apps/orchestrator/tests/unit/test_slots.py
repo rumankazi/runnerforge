@@ -614,8 +614,9 @@ async def test_acquire_installation_full_writes_the_deferral_and_skips_the_pool(
     db.jobs["1-2-1"] = {"open": True, "decision": {"kind": "vm_submitted"}, "x": 1}
     result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS, DEFER)
     assert (result.outcome, result.installation_holders) == ("installation_full", 2)
-    # The job last: every transaction takes its documents in one order.
-    assert db.read_paths == [("capacity", "inst-7"), ("jobs", "1-2-1")]
+    # The installation's document isn't locked for a refusal.
+    assert db.plain_reads == [("capacity", "inst-7")]
+    assert db.read_paths == [("jobs", "1-2-1")]
     assert "pool" not in db.docs
     rec = db.jobs["1-2-1"]
     at = rec["decision"].pop("at")
@@ -641,6 +642,8 @@ async def test_acquire_installation_full_saves_dropped_expired_holders(db):
     result = await _ledger(db).acquire(_live_req(limit=1), NO_CAPS, DEFER)
     assert result.outcome == "installation_full"
     assert set(db.docs["inst-7"]["holders"]) == {"a"}
+    # The job last: every transaction takes its documents in one order.
+    assert db.read_paths == [("capacity", "inst-7"), ("jobs", "1-2-1")]
 
 
 @pytest.mark.parametrize("held", [False, True])
@@ -700,18 +703,22 @@ async def test_acquire_heals_a_holder_missing_at_one_level_and_reports_held(db, 
         assert set(db.docs[doc]["holders"]) == {"runnerforge-1-2-1"}
 
 
-async def test_three_concurrent_acquires_under_a_limit_of_two(db):
-    ledger = _ledger(db)
-    results = await asyncio.gather(
+async def _burst(ledgers: list[FirestoreSlotLedger], limit: int | None) -> list:
+    return await asyncio.gather(
         *(
             ledger.acquire(
-                _live_req(f"vm-{n}", job_key=f"job-{n}", limit=2),
+                _live_req(f"vm-{n}", job_key=f"job-{n}", limit=limit),
                 NO_CAPS,
                 Deferral("jobs", f"job-{n}", {}, {"kind": "deferred"}),
             )
-            for n in range(3)
+            for n, ledger in enumerate(ledgers)
         )
     )
+
+
+async def test_three_concurrent_acquires_under_a_limit_of_two(db):
+    # On three instances: within one they take turns.
+    results = await _burst([_ledger(db) for _ in range(3)], 2)
     assert sorted(r.outcome for r in results) == [
         "granted",
         "granted",
@@ -722,6 +729,56 @@ async def test_three_concurrent_acquires_under_a_limit_of_two(db):
     assert len(db.docs["inst-7"]["holders"]) == len(db.docs["pool"]["holders"]) == 2
     [deferred] = [n for n, r in enumerate(results) if r.outcome != "granted"]
     assert set(db.jobs) == {f"job-{deferred}"}
+
+
+@pytest.mark.parametrize(("limit", "granted"), [(2, 2), (None, 10)])
+async def test_a_burst_on_one_instance_never_collides(db, limit, granted):
+    results = await _burst([_ledger(db)] * 10, limit)
+    outcomes = [r.outcome for r in results]
+    assert outcomes.count("granted") == granted
+    assert outcomes.count("installation_full") == 10 - granted
+    assert {t.attempts for t in db.transactions} == {1}
+    # Past the limit, only the job's own record is taken in a transaction.
+    assert db.read_paths.count(("capacity", "inst-7")) == (2 if limit else 0)
+    assert len(db.jobs) == 10 - granted
+
+
+async def test_waiting_for_a_turn_counts_towards_the_bound(db):
+    ledger = _ledger(db)
+    async with ledger._gate("inst-7"):
+        result = await ledger.acquire(_live_req(limit=2), NO_CAPS, DEFER, 0.01)
+    assert (result.outcome, result.error_class) == ("unavailable", "TimeoutError")
+    assert db.transactions == []
+    # Its place in line is gone too.
+    again = await ledger.acquire(_live_req(limit=2), NO_CAPS, DEFER)
+    assert again.outcome == "granted"
+
+
+async def test_a_read_that_loses_a_lock_conflict_is_retried(db):
+    db.docs["pool"] = {"holders": {"a": _live("a")}}
+    db.aborted_reads = 2
+    result = await _ledger(db).apply_repair(
+        [_vm("a")], set(), datetime.now(UTC), vcpus_of=_vcpus, vm_lifetime=LIFETIME
+    )
+    assert result is not None and result.holders == 1
+    assert len(db.transactions) == 3
+
+
+async def test_lock_conflicts_are_retried_a_bounded_number_of_times(db, monkeypatch):
+    monkeypatch.setattr(slots, "RETRY_JITTER_SECONDS", 0)
+    db.aborted_reads = 100
+    result = await _ledger(db).acquire(_live_req(), NO_CAPS, DEFER)
+    assert (result.outcome, result.error_class) == ("unavailable", "Aborted")
+    assert len(db.transactions) == slots.MAX_ATTEMPTS
+
+
+async def test_a_lock_conflict_past_the_bound_is_not_retried(db, monkeypatch):
+    monkeypatch.setattr(slots, "RELEASE_TIMEOUT_SECONDS", 0.01)
+    db.delay = 0.03
+    db.aborted_reads = 1
+    await _ledger(db).release("vm", 7)
+    await asyncio.sleep(0.1)
+    assert slots._background == set() and len(db.transactions) == 1
 
 
 async def test_acquire_failure_is_unavailable_and_logged_by_class(db, caplog):
