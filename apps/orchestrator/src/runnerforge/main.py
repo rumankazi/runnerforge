@@ -256,10 +256,13 @@ async def webhook(
     # App is public, anyone's in_progress/completed events would otherwise
     # grow the store. Written before the handler, so a failing GCE lookup in
     # the handler doesn't lose the fact. Bounded and fail-open.
+    admission_seconds = 0.0
     if ADMISSION == "registry":
         # Records follow "allow-listed, or approved at least once", so a
         # tenant suspended mid-job still gets its in_progress/completed facts.
+        started = time.monotonic()
         admission = await decide_admission(event.installation.id)
+        admission_seconds = time.monotonic() - started
         if event.action == "queued":
             logger.info(
                 "Admission decision",
@@ -284,7 +287,10 @@ async def webhook(
     match event.action:
         case "queued":
             handle = await handle_queued(
-                event, received_at=received_at, admission=admission
+                event,
+                received_at=received_at,
+                admission=admission,
+                firestore_seconds=admission_seconds,
             )
             if handle is not None:
                 # Snapshot context now; background task re-installs it before polling

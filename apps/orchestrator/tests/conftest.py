@@ -1,3 +1,5 @@
+import asyncio
+import copy
 import os
 import tempfile
 from pathlib import Path
@@ -129,7 +131,11 @@ class FakeJobStore:
         self.by_installation: dict[int, list[tuple[str, dict]]] = {}
         self.queried: list[int] = []
         self.claims: list[tuple] = []
-        self.claim_result = True
+        # What each claim answers, in turn; past the last, "claimed".
+        self.claim_results: list[str] = []
+        self.slot_granted = True
+        # The slot and caps each claim asked with, answered or not.
+        self.slots: list[tuple] = []
         self.purged: list[tuple[int, int]] = []
         self.purge_result: int | None = 0
 
@@ -161,14 +167,20 @@ class FakeJobStore:
         self.queried.append(installation_id)
         return self.by_installation.get(installation_id, [])[:limit]
 
-    async def claim_start(self, key, expected_start, decision, next_check_at):
-        from runnerforge.job_store import claimable
+    async def claim_start(
+        self, key, expected_start, decision, next_check_at, slot, caps
+    ):
+        from runnerforge.job_store import Claim, claimable
 
+        self.slots.append((slot, caps))
+        outcome = self.claim_results.pop(0) if self.claim_results else "claimed"
         records = {k: r for recs in self.by_installation.values() for k, r in recs}
-        if not self.claim_result or not claimable(records.get(key, {}), expected_start):
-            return False
+        if outcome == "claimed" and not claimable(records.get(key, {}), expected_start):
+            outcome = "moved_on"
+        if outcome != "claimed":
+            return Claim(outcome)
         self.claims.append((key, expected_start, decision, next_check_at))
-        return True
+        return Claim("claimed", slot is not None and self.slot_granted)
 
     async def patch(self, key, fields):
         self.patches.append((key, fields))
@@ -196,27 +208,36 @@ def fake_job_store(monkeypatch) -> FakeJobStore:
 
 class FakeSlotLedger:
     """In-memory slot ledger (ADR-020 step 5): records every call; `outcome`
-    sets what acquire reports."""
+    sets what acquire reports, `held` what repair leaves per installation (None:
+    the repair fails)."""
 
     enabled = True
 
     def __init__(self) -> None:
         self.outcome = "granted"
         self.acquired: list[tuple] = []
+        self.deferrals: list = []
+        self.timeouts: list[float] = []
+        self.held = lambda deleted: {}
+        self.synced: list[tuple] = []
         # (vm_name, installation_id, owned)
         self.released: list[tuple[str, int, bool]] = []
         self.repairs: list[dict] = []
 
-    async def acquire(self, req, caps):
+    async def acquire(self, req, caps, defer, timeout):
         from runnerforge.slots import SlotResult
 
         self.acquired.append((req, caps))
-        return SlotResult(self.outcome)
+        self.deferrals.append(defer)
+        self.timeouts.append(timeout)
+        return SlotResult(self.outcome, installation_holders=2)
 
     async def release(self, vm_name, installation_id, *, owned=False):
         self.released.append((vm_name, installation_id, owned))
 
     async def apply_repair(self, vms, deleted, listed_at, *, vcpus_of, vm_lifetime):
+        from runnerforge.slots import RepairResult
+
         self.repairs.append(
             {
                 "vms": [vm.name for vm in vms],
@@ -226,6 +247,12 @@ class FakeSlotLedger:
                 "vm_lifetime": vm_lifetime,
             }
         )
+        if self.held is None:
+            return None
+        return RepairResult(len(vms), 0, 0, self.held(set(deleted)))
+
+    async def sync_waiters(self, keep, since):
+        self.synced.append((keep, since))
 
 
 @pytest.fixture
@@ -234,3 +261,153 @@ def fake_slot_ledger(monkeypatch) -> FakeSlotLedger:
     ledger = FakeSlotLedger()
     monkeypatch.setattr("runnerforge.slots._ledger", ledger)
     return ledger
+
+
+# --- Firestore transactions, in memory ---
+
+
+def _merged(old: dict, new: dict) -> dict:
+    """set(merge=True): nested maps merge, everything else is replaced."""
+    result = dict(old)
+    for key, value in new.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merged(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+class _Snap:
+    def __init__(self, doc_id, data):
+        self.id = doc_id
+        self.exists = data is not None
+        self._data = data
+
+    def to_dict(self):
+        return copy.deepcopy(self._data)
+
+
+class _Doc:
+    def __init__(self, db, collection, doc_id):
+        self._db = db
+        self.path = (collection, doc_id)
+        self.id = doc_id
+
+    async def get(self, transaction=None):
+        return _Snap(self.id, await self._db.read(transaction, self.path))
+
+
+class _Collection:
+    def __init__(self, db, name):
+        self._db = db
+        self._name = name
+
+    def document(self, doc_id):
+        return _Doc(self._db, self._name, doc_id)
+
+    async def stream(self, transaction=None):
+        for doc_id in sorted(self._db.collections[self._name]):
+            data = await self._db.read(transaction, (self._name, doc_id))
+            yield _Snap(doc_id, data)
+
+
+class _Transaction:
+    def __init__(self, max_attempts):
+        self.max_attempts = max_attempts
+        self.attempts = 0
+        self.reads: dict[tuple, int] = {}
+        self.writes: list[tuple] = []
+
+    def begin(self):
+        self.attempts += 1
+        self.reads = {}
+        self.writes = []
+
+    def set(self, ref, data, merge=False):
+        self.writes.append(("merge" if merge else "set", ref.path, data))
+
+    def update(self, ref, data):
+        self.writes.append(("update", ref.path, data))
+
+    def delete(self, ref):
+        self.writes.append(("delete", ref.path, None))
+
+
+class FakeDb:
+    """A Firestore client for transactions: `docs` is the `capacity`
+    collection, `jobs` the job records. A commit fails, and the transaction
+    runs again, if a document it read changed meanwhile."""
+
+    def __init__(self):
+        self.docs: dict = {}
+        self.jobs: dict = {}
+        self.collections = {"capacity": self.docs, "jobs": self.jobs}
+        self.versions: dict[tuple, int] = {}
+        self.transactions: list[_Transaction] = []
+        # Every document read, in order.
+        self.read_paths: list[tuple] = []
+        self.fail: Exception | None = None
+        self.delay = 0.0
+
+    def collection(self, name):
+        return _Collection(self, name)
+
+    def transaction(self, max_attempts):
+        transaction = _Transaction(max_attempts)
+        self.transactions.append(transaction)
+        return transaction
+
+    async def read(self, transaction, path):
+        assert transaction is not None
+        assert not transaction.writes, "Firestore refuses a read after a write"
+        # Always yields, so concurrent transactions interleave.
+        await asyncio.sleep(self.delay)
+        if self.fail is not None:
+            raise self.fail
+        self.read_paths.append(path)
+        transaction.reads[path] = self.versions.get(path, 0)
+        return copy.deepcopy(self.collections[path[0]].get(path[1]))
+
+    def commit(self, transaction) -> bool:
+        if any(self.versions.get(p, 0) != v for p, v in transaction.reads.items()):
+            return False
+        from google.cloud import firestore
+
+        for kind, (collection, doc_id), data in transaction.writes:
+            docs = self.collections[collection]
+            self.versions[collection, doc_id] = (
+                self.versions.get((collection, doc_id), 0) + 1
+            )
+            if kind == "delete":
+                docs.pop(doc_id, None)
+            elif kind == "set":
+                docs[doc_id] = copy.deepcopy(data)
+            elif kind == "merge":
+                docs[doc_id] = _merged(docs.get(doc_id, {}), data)
+            else:
+                updated = {**docs[doc_id], **data}
+                docs[doc_id] = {
+                    k: copy.deepcopy(v)
+                    for k, v in updated.items()
+                    if v is not firestore.DELETE_FIELD
+                }
+        return True
+
+
+@pytest.fixture
+def db(monkeypatch) -> FakeDb:
+    fake = FakeDb()
+
+    def transactional(fn):
+        async def run(transaction):
+            for _ in range(transaction.max_attempts):
+                transaction.begin()
+                result = await fn(transaction)
+                if fake.commit(transaction):
+                    return result
+            raise ValueError("Failed to commit transaction")
+
+        return run
+
+    monkeypatch.setattr("google.cloud.firestore.async_transactional", transactional)
+    return fake

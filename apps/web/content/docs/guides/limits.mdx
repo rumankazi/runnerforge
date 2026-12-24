@@ -94,8 +94,9 @@ An installation gets these beta defaults when it's approved:
   minutes. GitHub may also hand the job to one of your idle runners first.
 - **Rejected jobs** get no VM and stay queued until you cancel them or GitHub cancels them after 24
   hours. Nothing is reported back to GitHub.
-- **Limits are soft.** Each job counts your VMs before any of them exists, so a burst of jobs queued
-  at the same moment can start more VMs than the limit. The shared quotas above stay the hard ceiling.
+- **The VM limit is hard.** A burst of jobs queued at the same moment can't go over it: the ones past
+  the limit wait. If the count itself is unavailable, new jobs wait too. In the rare case that a waiting
+  job can't be recorded, it is rejected, and you need to re-run it.
 - **The owner can change them.** Limits can be raised or lifted per installation (see
   [Asking for more](#asking-for-more)). The owner can also suspend an installation: its new jobs get
   no VM, and VMs already running end with their job or at their cap.

@@ -82,7 +82,7 @@ No tokens are stored there.
 
 **In Firestore, the slot ledger:**
 
-The database `runnerforge` also counts which runner VMs hold a slot, so every orchestrator instance applies the same concurrency limits ([ADR-020](/docs/design/decisions#hosted-isolation-a-pool-project-for-tenant-vms), step 5). For each VM it holds the VM name, its installation ID, its job's `{run_id}-{job_id}-{run_attempt}`, its vCPU count and timestamps, in one shared document and one per installation. An entry is removed when its VM is deleted; a released VM's name, installation ID and vCPU count stay in the shared document for 15 to 20 minutes. The per-installation document is named after your installation ID; the reconciler deletes it within a run (5 minutes) of it holding nothing, uninstalls included. Point-in-time recovery keeps 7 days of earlier versions. No tokens or repository names are stored there.
+The database `runnerforge` also counts which runner VMs hold a slot, so every orchestrator instance applies the same concurrency limits ([ADR-020](/docs/design/decisions#hosted-isolation-a-pool-project-for-tenant-vms), step 5). For each VM it holds the VM name, its installation ID, its job's `{run_id}-{job_id}-{run_attempt}`, its vCPU count and timestamps, in one shared document and one per installation. An entry is removed when its VM is deleted; a released VM's name, installation ID and vCPU count stay in the shared document for 15 to 20 minutes. While all runners together are at their cap, the shared document also lists each waiting job: its `{run_id}-{job_id}-{run_attempt}`, installation ID, vCPU count, and when it was queued and last seen waiting. That entry goes when the job starts, or within about 20 minutes of it no longer waiting. The per-installation document is named after your installation ID; the reconciler deletes it within a run (5 minutes) of it holding nothing, uninstalls included. Point-in-time recovery keeps 7 days of earlier versions. No tokens or repository names are stored there.
 
 **In Cloud Logging:**
 
@@ -130,7 +130,7 @@ More detail on the implementation is in [Security](/docs/design/security).
 
 - **Administration is broader than we need.** It's the only permission GitHub accepts for repository-level runner registration.
 - **Tenants aren't isolated** at the project or network level yet. See [Isolation today](#isolation-today).
-- **Limits are soft.** A burst of jobs queued at once can start more VMs than an installation's concurrency limit, and every tenant shares the project's quotas.
+- **Capacity is shared.** Each installation has a hard concurrency limit, but every tenant shares the project's quotas, so others' use can delay your jobs.
 - **No certification or third-party audit.** This is a portfolio platform-engineering project, not a commercial service. You can check the claims here against the public source code, but no third party has attested them.
 - **No bug bounty.** Please report security issues privately to the maintainer, not in a public issue.
 

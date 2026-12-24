@@ -74,12 +74,13 @@ class FakeRegistry:
 
 
 @pytest.fixture
-def world(monkeypatch, fake_job_store):
+def world(monkeypatch, fake_job_store, fake_slot_ledger):
     """Allowlist mode, installation IID allow-listed: no capacity pass."""
 
     class World:
         def __init__(self) -> None:
             self.store = fake_job_store
+            self.ledger = fake_slot_ledger
             self.vms: list[VmInfo] = []
             self.runners: dict[str, Runner | None | Exception] = {}
             self.registry = FakeRegistry()
@@ -127,9 +128,9 @@ def world(monkeypatch, fake_job_store):
         AsyncMock(side_effect=RuntimeError("not under test")),
     )
     monkeypatch.setattr(reconcile, "decide_admission", decide)
-    monkeypatch.setattr(
-        reconcile, "active_vm_names", AsyncMock(side_effect=lambda iid: world.active)
-    )
+    fake_slot_ledger.held = lambda deleted: {
+        iid: len(world.active - deleted) for iid in world.admission
+    }
     monkeypatch.setattr(
         reconcile, "get_installation_token", AsyncMock(return_value="ghs")
     )
@@ -586,7 +587,7 @@ async def test_limited_job_whose_vm_is_deleted_starts_again(world, monkeypatch):
 
 
 async def test_freed_slot_starts_a_deferred_job_in_the_same_run(world, monkeypatch):
-    """The live listing may still show the deleted VM; it doesn't count."""
+    """The repair drops the deleted VM's slot before the pass counts."""
     _registry_mode(world, monkeypatch)
     deferred = _record(9, decision={"kind": "deferred"})
     world.store.open = [deferred]

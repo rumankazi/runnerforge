@@ -72,11 +72,23 @@ every 5 minutes, a daily sweep (`sweep.py`), and a runtime cap that GCE enforces
   <Step>
     **Apply the limits** (registry mode, installations with limits). A size above `max_size`, or a literal
     type the limits don't allow, logs `Limit rejected` and the outcome `rejected` (`limit_size`). `spot_only`
-    forces Spot, and the VM's runtime cap becomes `max_runtime_minutes` plus 15 minutes. If the installation
-    already has `max_concurrent_vms` VMs PROVISIONING, STAGING or RUNNING, the job is recorded `deferred`
-    (`limit_concurrency`), logs `Job deferred`, and returns 200 with no VM; the
-    [capacity pass](#capacity-pass) starts it later. If that count fails, the job is admitted; so is one
-    whose deferral can't be recorded, flagged `deferral_unrecorded`.
+    forces Spot, and the VM's runtime cap becomes `max_runtime_minutes` plus 15 minutes. A job with more vCPUs
+    than the whole pool cap (`MAX_TOTAL_VCPUS`, off by default) is rejected the same way, for every installation.
+  </Step>
+  <Step>
+    **Take a slot** in the ledger in Firestore ([ADR-020](/docs/design/decisions#hosted-isolation-a-pool-project-for-tenant-vms), step 5).
+    One transaction checks the installation's `max_concurrent_vms`, then the caps on all VMs together
+    (`MAX_TOTAL_VMS` and `MAX_TOTAL_VCPUS`, both off by default). A job with no free slot is recorded
+    `deferred` in that same transaction (`limit_concurrency`, or `pool_full`), logs `Job deferred`, and returns
+    200 with no VM; the [capacity pass](#capacity-pass) starts it later. A redelivery finds its slot already
+    held and carries on. If there is no slot and the job has moved on meanwhile, the outcome is
+    `already_completed` (`moved_on`).
+
+    If the ledger can't answer within 3 s (less when Firestore was already slow for this request), the job is
+    recorded `deferred` (`slots_unavailable`). A job that needs a slot is stored that way from its first write,
+    until the webhook decides, so if Firestore fails in between, the reconciler still starts it. Only if none of
+    these writes is known to have landed is it `rejected`, with the same reason: re-run it by hand. Only the allow-listed owner's jobs go ahead without a slot, flagged
+    `slot_unrecorded`, and only while the pool caps are off.
   </Step>
   <Step>
     **Get a registration token.** The App JWT is exchanged for an installation token. That token then
@@ -94,12 +106,15 @@ every 5 minutes, a daily sweep (`sweep.py`), and a runtime cap that GCE enforces
 </Steps>
 
 If the token fetch or the GCE insert fails, the orchestrator records an `errored` fact with that stage and
-returns 500.
+returns 500. The capacity pass retries such a job if it needed a slot; the allow-listed owner's, with the pool caps off,
+is left to a re-run.
 
-<Callout type="info" title="Job records never block a job">
-  Every store call is bounded at 2 s and fails open: a slow or broken store logs `Job store write failed`
-  and the webhook carries on. If the first call on a `queued` request fails, that request skips its other
-  writes, so a degraded store adds at most about 4 s. Records are written for every action, only for
+<Callout type="info" title="Job records don't block a job; slots can">
+  Every store call is bounded at 2 s: a slow or broken store logs `Job store write failed`
+  and the webhook carries on. The slot ledger is in the same Firestore, though, and a job without a slot gets
+  no VM, so during an outage every job except the allow-listed owner's (with the pool caps off) waits. If the first
+  call on one of the owner's `queued` requests fails, that request skips the ledger and its other writes; anyone
+  else's still asks for a slot, and records the deferral. Records are written for every action, only for
   installations that are allow-listed or were approved at least once (in allowlist mode, the allow-list
   alone). A rejection of an installation never approved is logged, not recorded.
 </Callout>
@@ -300,8 +315,8 @@ also holds a slot. Every run, in both admission modes, the reconciler asks GitHu
 - **Bounds:** 10 checks a run, 15 s each, and no new check after 30 s, in a different order each run so VMs kept
   every run (long jobs) can't always take the checks. A failed check is logged and the VM kept; it doesn't stop the
   run.
-- **After a delete:** the VM is left out of the rest of the run, so the capacity pass can use its slot at once (a
-  live listing that still shows it doesn't count it). The cleanup writes nothing on job records. A job whose own VM
+- **After a delete:** the VM is left out of the rest of the run, so the capacity pass can use its slot at once (the
+  slot ledger is repaired after the deletes). The cleanup writes nothing on job records. A job whose own VM
   it was is left to the batch, which asks GitHub first: a runner gone from GitHub usually ran its job, even when the
   webhooks that would say so were lost. `Reconcile completed` reports `orphans_deleted`; each delete logs
   `Orphan VM deleted`. A VM GCE no longer has (its `completed` webhook got there first) isn't counted.
@@ -312,35 +327,43 @@ check and the deregistration is lost with the VM.
 ### Capacity pass
 
 With `ADMISSION=registry` ([ADR-019](/docs/design/decisions#tenant-registry-install-to-register-admin-approval-per-installation-limits)),
-the reconciler starts VMs for jobs waiting under an installation's limit, and for jobs left without a VM. GitHub gives a queued job to any idle
+the reconciler starts VMs for jobs waiting for a free slot, and for jobs left without a VM. GitHub gives a queued job to any idle
 runner with matching labels, so it works from free slots, not from decision kinds.
 
 - **Installations:** every one approved at least once, plus the allow-list. One that's no longer admitted gets its
   deferred jobs marked `rejected` with the reason, except one GitHub has suspended: its deferred jobs keep waiting
   and start after an unsuspend. If the registry can't be read, the installation is skipped for
   the run, not rejected, and its stuck verdicts wait too.
-- **Free slots:** `max_concurrent_vms` minus the installation's PROVISIONING, STAGING or RUNNING VMs, counted live,
-  leaving out the VMs the orphan cleanup just deleted.
-  Unlimited installations (limits lifted, or allow-listed) are bounded only by the run's cap.
+- **Free slots:** `max_concurrent_vms` minus the slots the installation holds in the ledger, which each run first
+  repairs against its GCE listing. A TERMINATED VM holds its slot until it is deleted. This only sizes the work: each
+  start's claim decides. Unlimited installations (limits lifted, or allow-listed) are bounded only by the run's cap,
+  and by the pool caps when those are on. If the repair fails, no job starts that run, except the allow-listed
+  owner's while the pool caps are off.
 - **Waiting jobs**, oldest first from that installation's open records (up to 100): deferred jobs; and
-  jobs whose VM is gone, dead or running another job (not within 3 minutes of their decision). Not jobs queued over 23.5 h, nor ones with 2 reconciler starts already.
+  jobs whose VM is gone, dead or running another job. Not within 3 minutes of a `vm_submitted` or
+  `slots_unavailable` decision, whose webhook may still be running. Not jobs queued over 23.5 h, nor ones with 2 reconciler starts already.
 - **Each one:** it asks GitHub for the job. One that's no longer queued gets its fact and is left. A VM of the same
   installation and repository that is up, not on a job, under 15 minutes old and has covering labels can still
-  take it, so it waits; each such VM excuses one job. A job its limits now reject is marked `rejected`
+  take it, so it waits; each such VM excuses one job. A job its limits, or the pool's vCPU cap, now reject is marked `rejected`
   (`limit_size`).
-- **A start** first claims the record with a conditional write: only if it has no `in_progress` or `completed`
+- **A start** first takes its slot and claims the record in one transaction: only if a slot is free, and the record has no `in_progress` or `completed`
   and nobody started it since it was read. The claim writes `decision {kind: vm_submitted, source: reconcile,
   start, vm_name}`, clears the last attempt's `vm`, `preempted` and `errored`, and resets the backoff. The VM is
   then created by the same code as the webhook path, with `queued_received_at` set to now and the run's installation
   token, and a watcher records its `vm` fact as on the webhook path. Its name is the base name for a job that never
-  had a VM, otherwise `-r{start}`; names are never reused.
+  had a VM, otherwise `-r{start}`; names are never reused. If the ledger can't answer, the allow-listed owner's job
+  is claimed once more without a slot (pool caps off), and any other waits for the next run. One limited
+  installation's failed claim ends only its own turn, since its own document may be what's busy; a second installation's,
+  or an unlimited one's, ends the run's starts for everyone but that owner.
 - **Capacity errors:** a start whose operation failed with `QUOTA_EXCEEDED` or `ZONE_RESOURCE_POOL_EXHAUSTED`
   isn't counted against the job: the next start reuses its number and name (GCE never made that VM), up to 3
   times per job. The watcher's `vm` fact names its VM, so only a failure of the latest start counts. While such a
   failure is under 10 minutes old, a quota error pauses every start and a stockout pauses only that machine type.
 - **Bounds:** 10 starts a run, 3 GitHub lookups per free slot, 15 s per start, one start per installation per
-  round. A failed start ends that installation's turn for the run; a quota or zone-capacity error ends the pass.
-  A slot is counted from the claim, so a start cancelled mid-insert still holds one. `Reconcile completed` reports
+  round. With the pool caps on it is first come, first served over all installations instead: a full pool ends the
+  pass, and the waiting jobs keep their places, so a new webhook can't take a slot they are waiting for. That goes for
+  jobs left over from the run's 10 starts too; a limited installation holds places only for its free slots. A failed start ends that installation's turn for the run; a quota or zone-capacity error ends the pass.
+  A start cancelled mid-insert still holds its slot, until a repair finds no VM. `Reconcile completed` reports
   `started`.
 
 ## Runtime cap
@@ -364,6 +387,6 @@ GitHub doesn't retry failed webhook deliveries.
 ## Concurrency
 
 Each Cloud Run instance handles up to 10 requests at once, and the service scales to 50 instances. No job
-state lives in the orchestrator process (only API clients and startup caches); the only shared job state
-is GCE itself. Simultaneous jobs with the same labels each get their
+state lives in the orchestrator process (only API clients and startup caches). Instances share it through GCE and
+Firestore: transactions on the slot ledger keep jobs queued at the same moment within the limits. Simultaneous jobs with the same labels each get their
 own VM, and GitHub hands the runners out to queued jobs, which is where swaps come from.

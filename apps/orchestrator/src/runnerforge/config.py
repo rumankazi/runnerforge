@@ -170,3 +170,48 @@ ADMISSION = parse_admission(os.environ.get("ADMISSION", "allowlist"))
 JOB_STORE = parse_job_store(os.environ.get("JOB_STORE", "none"))
 # An empty value would make the client fall back to "(default)" silently.
 FIRESTORE_DATABASE = os.environ.get("FIRESTORE_DATABASE") or "runnerforge"
+
+
+def parse_cap(name: str, value: str) -> int:
+    """A typo raises at import, so a bad revision fails its canary instead of
+    running without the cap."""
+    if not re.fullmatch(r"[0-9]+", value.strip()):
+        raise ValueError(f"{name} must be a whole number, 0 or more, got {value!r}")
+    return int(value)
+
+
+def validate_caps(
+    control_project: str,
+    vm_project: str,
+    admission: str,
+    job_store: str,
+    max_vms: int,
+    max_vcpus: int,
+) -> None:
+    """Called at import, so a bad deploy fails at startup."""
+    if vm_project != control_project and not (max_vms and max_vcpus):
+        raise ValueError(
+            "MAX_TOTAL_VMS and MAX_TOTAL_VCPUS must both be set when "
+            "RUNNER_VM_PROJECT_ID differs from GCP_PROJECT_ID"
+        )
+    if (max_vms or max_vcpus) and (admission != "registry" or job_store != "firestore"):
+        # The caps are kept in Firestore, and only the capacity pass, which
+        # runs in registry mode, starts the jobs they defer.
+        raise ValueError(
+            "MAX_TOTAL_VMS and MAX_TOTAL_VCPUS need ADMISSION=registry and "
+            "JOB_STORE=firestore"
+        )
+
+
+# Caps on all runner VMs together (ADR-020), over every installation; 0 (the
+# default) is off. Jobs over a cap wait for a free slot.
+MAX_TOTAL_VMS = parse_cap("MAX_TOTAL_VMS", os.environ.get("MAX_TOTAL_VMS", "0"))
+MAX_TOTAL_VCPUS = parse_cap("MAX_TOTAL_VCPUS", os.environ.get("MAX_TOTAL_VCPUS", "0"))
+validate_caps(
+    GCP_PROJECT_ID,
+    RUNNER_VM_PROJECT_ID,
+    ADMISSION,
+    JOB_STORE,
+    MAX_TOTAL_VMS,
+    MAX_TOTAL_VCPUS,
+)

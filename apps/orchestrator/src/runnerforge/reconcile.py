@@ -13,10 +13,10 @@ Each run first cleans up after installations GitHub cut off (suspended or
 uninstalled, ADR-019 step 4), then deletes orphan VMs: runners GitHub no
 longer lists, or lists as idle with no job they could take. It then deletes
 VMs left TERMINATED and repairs the slot ledger against the listing (ADR-020
-step 5). With
-ADMISSION=registry, it then starts VMs for jobs waiting under an
-installation's limit, and for jobs left without a VM (ADR-019, the capacity
-pass). Last, it checks due records.
+step 5). With ADMISSION=registry, it then starts VMs for jobs waiting for a
+free slot, and for jobs left without a VM (ADR-019, the capacity pass): each
+start takes its slot in the transaction that claims the job. Last, it checks
+due records.
 """
 
 import asyncio
@@ -41,10 +41,8 @@ from runnerforge.admission import (
 )
 from runnerforge.compute_client import (
     ACTIVE_STATUSES,
-    ACTIVE_VMS_TIMEOUT_SECONDS,
     MAX_VM_RUN_DURATION,
     OperationHandle,
-    active_vm_names,
     delete_vm,
     list_runnerforge_vms,
     machine_type_vcpus,
@@ -61,7 +59,12 @@ from runnerforge.github_client import (
     get_job,
     get_runner,
 )
-from runnerforge.handlers import RunnerVmSpec, submit_runner_vm
+from runnerforge.handlers import (
+    CAPS,
+    RunnerVmSpec,
+    slots_fail_open,
+    submit_runner_vm,
+)
 from runnerforge.job_store import (
     FIRST_CHECK_DELAY,
     RETENTION,
@@ -71,13 +74,23 @@ from runnerforge.job_store import (
     get_job_store,
     job_key,
 )
-from runnerforge.machine_policy import MachinePolicyError, resolve_labels
+from runnerforge.machine_policy import (
+    MachinePolicy,
+    MachinePolicyError,
+    resolve_labels,
+)
 from runnerforge.models import GitHubJob, ReconcileResult, VmInfo
-from runnerforge.registry import DELETED_RETENTION, RegistryEntry, get_registry
+from runnerforge.registry import (
+    DELETED_RETENTION,
+    Limits,
+    RegistryEntry,
+    get_registry,
+)
 from runnerforge.slots import (
     EXPIRY_SLACK,
-    NO_CAPS,
+    RepairResult,
     SlotRequest,
+    Waiter,
     get_slot_ledger,
     machine_vcpus,
 )
@@ -288,7 +301,7 @@ async def run_reconcile(
         logger.warning("Terminated cleanup skipped", extra={"reason": "run_budget"})
     vms = [vm for vm in vms if vm.name not in deleted]
     # After every delete of the run, so their slots are released with it.
-    await get_slot_ledger().apply_repair(
+    repaired = await get_slot_ledger().apply_repair(
         vms, deleted, listed_at, vcpus_of=_vcpus, vm_lifetime=MAX_VM_RUN_DURATION
     )
     await _serial_logging_pass(now, vms, open_records, tokens, errors)
@@ -306,7 +319,7 @@ async def run_reconcile(
             errors,
             on_started,
             rows,
-            deleted,
+            repaired,
         )
     # A started job's record changed; the batch's copy is stale.
     due = [(key, rec) for key, rec in due if key not in started_keys]
@@ -680,9 +693,19 @@ class _Queue:
     installation_id: int
     admission: Admission
     waiting: list[tuple[str, dict[str, Any]]]
-    free: int
+    # Free slots under its limit; None is no limit. How many starts a run
+    # makes is a separate bound (MAX_STARTS_PER_RUN).
+    free: int | None
     lookups: int
     busy: set[str]
+    # Its jobs start even when the slot ledger can't answer.
+    fail_open: bool
+    # Failed this run: no more starts, but its jobs still wait their turn.
+    done: bool = False
+
+    @property
+    def full(self) -> bool:
+        return self.free is not None and self.free <= 0
 
 
 @dataclass
@@ -696,8 +719,8 @@ class _Pass:
     deadline: float
     busy_runners: set[str | None]
     on_started: Callable[[OperationHandle], None] | None
-    # VMs the orphan cleanup deleted this run; a live listing may still show them.
-    deleted: set[str] = field(default_factory=set)
+    # Slots each installation held after this run's repair.
+    held: dict[int, int] = field(default_factory=dict)
     # Installations whose row says GitHub suspended them.
     suspended: set[int] = field(default_factory=set)
     started_keys: set[str] = field(default_factory=set)
@@ -705,8 +728,11 @@ class _Pass:
     stocked_out: set[str | None] = field(default_factory=set)
     spares_used: set[str] = field(default_factory=set)
     stopped: bool = False
-    # The slot ledger didn't answer this run: later starts don't ask it.
+    # The slot ledger failed this run. Later starts don't ask it: the owner's
+    # go ahead without a slot, and the rest wait for the next run.
     slots_unavailable: bool = False
+    # Installations whose claim got no answer.
+    failed_claims: set[int] = field(default_factory=set)
 
 
 async def _capacity_pass(
@@ -719,15 +745,16 @@ async def _capacity_pass(
     errors: list[str],
     on_started: Callable[[OperationHandle], None] | None,
     rows: dict[int, RegistryEntry],
-    deleted: set[str],
+    repaired: RepairResult | None,
 ) -> tuple[set[int], set[str]]:
-    """Start VMs for jobs waiting under an installation's limit: deferred
-    jobs, and jobs whose VM another job took or GCE never made. GitHub gives
-    a queued job to any idle runner with matching labels, so this works from
-    free slots, not decision kinds.
+    """Start VMs for jobs waiting for a free slot: deferred jobs, and jobs
+    whose VM another job took or GCE never made. GitHub gives a queued job to
+    any idle runner with matching labels, so this works from free slots, not
+    decision kinds.
 
     Returns the admitted installations (the batch leaves their stuck
     verdicts to this pass) and the records it started."""
+    since = datetime.now(UTC)
     run = _Pass(
         store,
         now,
@@ -738,8 +765,9 @@ async def _capacity_pass(
         time.monotonic() + PASS_BUDGET_SECONDS,
         busy_runners,
         on_started,
-        deleted,
+        {} if repaired is None else repaired.by_installation,
         {iid for iid, row in rows.items() if row.github_status == "suspended"},
+        slots_unavailable=repaired is None,
     )
     managed: set[int] = set()
     queues: list[_Queue] = []
@@ -755,6 +783,56 @@ async def _capacity_pass(
         queue = await _queue(run, iid, admission)
         if queue is not None:
             queues.append(queue)
+    if _paused(run, queues):
+        logger.warning("Capacity pass paused: quota full")
+    else:
+        await _start_waiting(run, queues)
+    # Skipped after a ledger failure: the tenants' queues were cut short, and
+    # their jobs would lose their places. A stale waiter expires by itself.
+    if CAPS.enabled and not run.slots_unavailable:
+        await get_slot_ledger().sync_waiters(_places(queues, now), since)
+    return managed, run.started_keys
+
+
+def _places(queues: list[_Queue], now: datetime) -> dict[str, Waiter]:
+    """The jobs only the full pool, or this run's bounds, still hold back.
+    A limited installation's jobs past its free slots wait for those first."""
+    places: dict[str, Waiter] = {}
+    for queue in queues:
+        mine = [
+            (key, place)
+            for key, rec in queue.waiting
+            if (place := _place(queue, rec, now)) is not None
+        ]
+        places.update(mine if queue.free is None else mine[: max(queue.free, 0)])
+    return places
+
+
+def _place(queue: _Queue, rec: dict[str, Any], now: datetime) -> Waiter | None:
+    """None for a job its turn won't start: it must not hold room."""
+    try:
+        policy = resolve_labels([str(label) for label in rec.get("labels") or []])
+    except MachinePolicyError:
+        return None
+    vcpus = _vcpus(policy.machine_type)
+    if _too_big(policy, vcpus, queue.admission.limits):
+        return None
+    queued_at = rec.get("queued_at")
+    return Waiter(
+        queue.installation_id,
+        vcpus,
+        queued_at if isinstance(queued_at, datetime) else now,
+        now,
+    )
+
+
+def _too_big(policy: MachinePolicy, vcpus: int, limits: Limits | None) -> bool:
+    return (limits is not None and exceeds_size(policy, limits)) or CAPS.too_big(vcpus)
+
+
+def _paused(run: _Pass, queues: list[_Queue]) -> bool:
+    """Whether a recent capacity failure pauses every start. Notes the
+    machine types that are stocked out."""
     # Recent capacity failures: a quota is project-wide, so it pauses every
     # start; a stockout is per machine type, so it pauses only that type.
     recent = [
@@ -763,28 +841,46 @@ async def _capacity_pass(
         for _, rec in queue.waiting
         if _capacity_failure(rec)
         and isinstance(rec["vm"].get("at"), datetime)
-        and now - rec["vm"]["at"] < CAPACITY_PAUSE
+        and run.now - rec["vm"]["at"] < CAPACITY_PAUSE
     ]
     if any(code == "QUOTA_EXCEEDED" for code, _ in recent):
-        logger.warning("Capacity pass paused: quota full")
-        return managed, run.started_keys
+        return True
     run.stocked_out = {machine_type for _, machine_type in recent}
     if run.stocked_out:
         logger.warning(
             "Capacity pass paused for stocked-out machine types",
             extra={"machine_types": sorted(str(t) for t in run.stocked_out)},
         )
-    # Round-robin, one start or skip per installation per round, so one
-    # tenant's backlog can't use up another's turn.
+    return False
+
+
+def _head(queue: _Queue, now: datetime) -> datetime:
+    """When the queue's oldest job was queued. One with nothing left sorts
+    first, so its turn removes it."""
+    if not queue.waiting:
+        return datetime.min.replace(tzinfo=UTC)
+    queued_at = queue.waiting[0][1].get("queued_at")
+    return queued_at if isinstance(queued_at, datetime) else now
+
+
+async def _start_waiting(run: _Pass, waiting: list[_Queue]) -> None:
+    queues = list(waiting)
     while queues and not run.stopped:
-        for queue in list(queues):
+        # Without global caps, round-robin: one start or skip per
+        # installation per round, so one tenant's backlog can't use up
+        # another's turn. With them the pool is shared, so it is first come,
+        # first served over all installations.
+        turn = list(queues)
+        if CAPS.enabled:
+            turn = [min(queues, key=lambda queue: _head(queue, run.now))]
+        for queue in turn:
             if (
                 run.stopped
                 or run.attempts >= MAX_STARTS_PER_RUN
                 or time.monotonic() > run.deadline
             ):
-                return managed, run.started_keys
-            if queue.free <= 0 or queue.lookups <= 0 or not queue.waiting:
+                return
+            if queue.done or queue.full or queue.lookups <= 0 or not queue.waiting:
                 queues.remove(queue)
                 continue
             queue.lookups -= 1
@@ -800,11 +896,12 @@ async def _capacity_pass(
                 )
                 # This installation is done for the run: a token or GCE
                 # outage would fail its next start the same way.
-                queue.free = 0
+                queue.done = True
+                if key not in run.started_keys:
+                    queue.waiting.insert(0, (key, rec))  # it still waits
                 if _out_of_capacity(e):
                     # Quota or a zone stockout: every start would fail.
                     run.stopped = True
-    return managed, run.started_keys
 
 
 async def _queue(run: _Pass, iid: int, admission: Admission) -> _Queue | None:
@@ -845,23 +942,23 @@ async def _queue(run: _Pass, iid: int, admission: Admission) -> _Queue | None:
             )
             run.counts["facts"] += 1
         return None
-    if admission.limits is None:
-        free = MAX_STARTS_PER_RUN
-    else:
-        try:
-            # Live, not the run's listing: the webhook path keeps creating.
-            async with asyncio.timeout(ACTIVE_VMS_TIMEOUT_SECONDS + 1):
-                active = await active_vm_names(iid)
-        except Exception as e:  # noqa: BLE001
-            # Fail closed: unlike a webhook, the next run asks again.
-            logger.warning(
-                "Capacity check failed",
-                extra={"installation_id": iid, "error_class": type(e).__name__},
-            )
-            return None
-        # By name: a deleted VM may or may not still be listed.
-        free = admission.limits.max_concurrent_vms - len(active - run.deleted)
-    return _Queue(iid, admission, waiting, free, max(free, 0) * LOOKUPS_PER_SLOT, busy)
+    fail_open = slots_fail_open(admission, CAPS)
+    if run.slots_unavailable and not fail_open:
+        # Its jobs keep waiting: the next run asks again.
+        logger.warning(
+            "Capacity check failed",
+            extra={"installation_id": iid, "reason": "ledger_unavailable"},
+        )
+        return None
+    free = None
+    if admission.limits is not None:
+        # Only an estimate, which saves GitHub lookups: webhooks keep taking
+        # slots, and each start's claim decides.
+        free = admission.limits.max_concurrent_vms - run.held.get(iid, 0)
+    slots = MAX_STARTS_PER_RUN if free is None else max(free, 0)
+    return _Queue(
+        iid, admission, waiting, free, slots * LOOKUPS_PER_SLOT, busy, fail_open
+    )
 
 
 def _waiting(
@@ -884,12 +981,15 @@ def _waiting(
     if isinstance(queued_at, datetime) and now - queued_at > STALE_QUEUED:
         return False
     decision = _decision(rec)
+    at = decision.get("at")
+    recent = isinstance(at, datetime) and now - at < START_GRACE
     if decision.get("kind") == "deferred":
-        return True
+        # `slots_unavailable` is also what a record says until its webhook
+        # decides (handlers): a recent one may still be in flight.
+        return not (recent and decision.get("reason") == "slots_unavailable")
     if decision.get("kind") != "vm_submitted" or not admission.admitted:
         return False
-    at = decision.get("at")
-    if isinstance(at, datetime) and now - at < START_GRACE:
+    if recent:
         return False
     vm = vms.get(_current_vm_name(key, rec))
     # Its own VM, up and not on another job, will take it.
@@ -899,6 +999,9 @@ def _waiting(
 async def _consider(run: _Pass, queue: _Queue, key: str, rec: dict[str, Any]) -> None:
     """Ask GitHub about one waiting job, then start a VM for it if nothing
     else can take it."""
+    if run.slots_unavailable and not queue.fail_open:
+        queue.done = True  # the ledger failed after its turn began
+        return
     iid = queue.installation_id
     repo, job_id = rec.get("repo"), rec.get("job_id")
     if not repo or job_id is None:
@@ -924,8 +1027,9 @@ async def _consider(run: _Pass, queue: _Queue, key: str, rec: dict[str, Any]) ->
     except MachinePolicyError:
         return  # admitted once with these labels; nothing to start
     limits = queue.admission.limits
-    if limits is not None and exceeds_size(policy, limits):
-        # Its limits changed since it was deferred.
+    vcpus = _vcpus(policy.machine_type)
+    if _too_big(policy, vcpus, limits):
+        # Its limits, or the caps, changed since it was deferred.
         await run.store.patch(
             key,
             {
@@ -957,40 +1061,68 @@ async def _consider(run: _Pass, queue: _Queue, key: str, rec: dict[str, Any]) ->
         vm_name = (
             base if _decision_kind(rec) == "deferred" and start == 0 else f"{base}-r{n}"
         )
-    if not await run.store.claim_start(
+    decision = {
+        "kind": "vm_submitted",
+        "source": "reconcile",
+        "start": n,
+        "vm_name": vm_name,
+        "machine_type": policy.machine_type,
+        "spot": spot,
+        "capacity_retries": retries,
+        "at": run.now,
+    }
+    next_check_at = run.now + BACKOFF[0]
+    queued_at = rec.get("queued_at")
+    slot = SlotRequest(
+        vm_name,
+        iid,
         key,
-        start,
-        {
-            "kind": "vm_submitted",
-            "source": "reconcile",
-            "start": n,
-            "vm_name": vm_name,
-            "machine_type": policy.machine_type,
-            "spot": spot,
-            "capacity_retries": retries,
-            "at": run.now,
-        },
-        run.now + BACKOFF[0],
-    ):
-        return  # moved on, or another run took it
+        vcpus,
+        None if limits is None else limits.max_concurrent_vms,
+        datetime.now(UTC) + max_run_duration + EXPIRY_SLACK,
+        "reconcile",
+        queued_at if isinstance(queued_at, datetime) else None,
+    )
+    if run.slots_unavailable:
+        slot = None
+    claim = await run.store.claim_start(key, start, decision, next_check_at, slot, CAPS)
+    if claim.outcome == "failed":
+        # It may have landed all the same: the batch's copy could be stale.
+        run.started_keys.add(key)
+        run.failed_claims.add(iid)
+        # A limited installation's claim reads its own document first, so a
+        # failure may be contention on that alone. A second installation's
+        # means the ledger is down, as does one that reads only the pool.
+        if limits is None or len(run.failed_claims) > 1:
+            run.slots_unavailable = True
+        if queue.fail_open and slot is not None:
+            # The owner's job doesn't wait for the ledger; repair adopts its
+            # VM. If the first claim did land, this one finds it.
+            claim = await run.store.claim_start(
+                key, start, decision, next_check_at, None, CAPS
+            )
+    if claim.outcome == "pool_full":
+        # Strictly first come, first served: nothing smaller jumps the queue.
+        run.stopped = True
+        queue.waiting.insert(0, (key, rec))
+        return
+    if claim.outcome == "installation_full":
+        queue.free = 0  # after all: a webhook took the slot
+        return
+    if claim.outcome == "failed":
+        # No answer: it keeps its place for the next run.
+        queue.done = True
+        queue.waiting.insert(0, (key, rec))
+        return
+    if claim.outcome == "moved_on":
+        return
     # Counted from the claim: a start cancelled mid-insert may still have
     # made its VM.
-    queue.free -= 1
+    if queue.free is not None:
+        queue.free -= 1
     run.attempts += 1
     # Its record changed with the claim, whatever happens next.
     run.started_keys.add(key)
-    slot = await _acquire_slot(
-        run,
-        SlotRequest(
-            vm_name,
-            iid,
-            key,
-            _vcpus(policy.machine_type),
-            None if limits is None else limits.max_concurrent_vms,
-            datetime.now(UTC) + max_run_duration + EXPIRY_SLACK,
-            "reconcile",
-        ),
-    )
     ledger = get_slot_ledger()
 
     async def record_errored(stage, exc: Exception) -> None:
@@ -1001,7 +1133,7 @@ async def _consider(run: _Pass, queue: _Queue, key: str, rec: dict[str, Any]) ->
             {"stage": stage, "error_class": type(exc).__name__},
             source="reconcile",
         )
-        if stage == "token" and slot == "granted":
+        if stage == "token" and claim.slot_granted:
             # No VM was made. A `gce_insert` error keeps the slot: GCE may
             # have made it anyway, and repair drops the slot if not.
             await ledger.release(vm_name, iid, owned=True)
@@ -1033,29 +1165,6 @@ async def _consider(run: _Pass, queue: _Queue, key: str, rec: dict[str, Any]) ->
         "Reconcile started job",
         extra={"job_key": key, "vm_name": vm_name, "start": n, "installation_id": iid},
     )
-
-
-async def _acquire_slot(run: _Pass, req: SlotRequest) -> str:
-    """ADR-020 step 5, release 1 (shadow): the slot is taken and logged, not
-    yet a condition of the start. Once the ledger fails in a run, later
-    starts skip it rather than each spending its bound; repair adopts their
-    VMs."""
-    if run.slots_unavailable:
-        logger.info(
-            "Slot decision",
-            extra={
-                "outcome": "skipped",
-                "source": req.source,
-                "installation_id": req.installation_id,
-                "vm_name": req.vm_name,
-                "reason": "ledger_unavailable",
-            },
-        )
-        return "skipped"
-    outcome = (await get_slot_ledger().acquire(req, NO_CAPS)).outcome
-    if outcome == "unavailable":
-        run.slots_unavailable = True
-    return outcome
 
 
 def _take_spare(run: _Pass, queue: _Queue, rec: dict[str, Any], repo: str) -> bool:

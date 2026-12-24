@@ -4,21 +4,24 @@ One document per job, keyed like the VM name without its `runnerforge-` prefix.
 The document holds facts (decision, vm, in_progress, completed, ...), never a
 status; readers derive the status from the facts.
 
-Every store call is bounded by a hard timeout and fails open: a slow or broken
-store logs `Job store write failed` and the webhook carries on. GitHub never
-retries a webhook, so a store outage must not turn into stuck jobs.
+Every store call is bounded by a hard timeout and never raises: a slow or
+broken store logs `Job store write failed` and the webhook carries on. GitHub
+never retries a webhook, so a store outage must not turn into stuck jobs. Only
+the slot decision, which shares this Firestore, can hold a job back
+(handlers.slots_fail_open).
 """
 
 import asyncio
 import contextlib
 import logging
+import time
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
 from google.api_core.exceptions import (
     AlreadyExists,
-    FailedPrecondition,
     NotFound,
     ServiceUnavailable,
 )
@@ -29,6 +32,17 @@ from google.cloud.firestore import FieldFilter
 
 from runnerforge.config import FIRESTORE_DATABASE, GCP_PROJECT_ID, JOB_STORE
 from runnerforge.models import WorkflowJobEvent
+from runnerforge.slots import (
+    Caps,
+    Deferral,
+    SlotRequest,
+    SlotResult,
+    SlotStep,
+    log_decision,
+    read_slot,
+    transact,
+    write_slot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +56,8 @@ FIRST_CHECK_DELAY = timedelta(minutes=5)
 # attempt, and its default write retry runs for up to 60 s, so the bound is
 # asyncio's, not the client's.
 CALL_TIMEOUT_SECONDS = 2.0
+# A start's claim is one transaction over the job and the slot ledger.
+CLAIM_TIMEOUT_SECONDS = 3.0
 # Bound for the startup warm-up read, which runs in the background.
 WARMUP_TIMEOUT_SECONDS = 3.0
 # Reconciler queries run inside a scheduled request, not a webhook, and return
@@ -69,6 +85,21 @@ class CreateResult(StrEnum):
 
 
 Record = tuple[str, dict[str, Any]]
+
+ClaimOutcome = Literal[
+    "claimed",
+    "moved_on",  # the job runs, is done, or was started since it was read
+    "installation_full",
+    "pool_full",
+    "failed",  # no answer; the claim may have landed
+]
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    outcome: ClaimOutcome
+    # This claim took the slot, so a start that made no VM may release it.
+    slot_granted: bool = False
 
 
 class JobStore(Protocol):
@@ -119,12 +150,15 @@ class JobStore(Protocol):
         expected_start: int,
         decision: dict[str, Any],
         next_check_at: datetime,
-    ) -> bool:
-        """Take an open, not yet running job for a reconciler start (ADR-019):
-        only if it has no `in_progress` or `completed` fact and its
-        `decision.start` is still `expected_start`. Replaces the decision,
-        clears the last attempt's verdicts and resets the backoff. False if
-        the job moved on, another run claimed it, or the write failed."""
+        slot: SlotRequest | None,
+        caps: Caps,
+    ) -> Claim:
+        """Take an open, not yet running job for a reconciler start (ADR-019),
+        and the slot for its VM with it (ADR-020): only if it has no
+        `in_progress` or `completed` fact and its `decision.start` is still
+        `expected_start`. Replaces the decision, clears the last attempt's
+        verdicts and resets the backoff. `slot=None` starts it without asking
+        the ledger. Never raises."""
         ...
 
     async def patch(self, key: str, fields: dict[str, Any]) -> None:
@@ -148,6 +182,11 @@ def claimable(rec: dict[str, Any], expected_start: int) -> bool:
         and not isinstance(rec.get("completed"), dict)
         and int(decision.get("start") or 0) == expected_start
     )
+
+
+def slot_deferral(key: str, base: dict[str, Any], decision: dict[str, Any]) -> Deferral:
+    """What a slot acquire writes to the job's record if no slot is free."""
+    return Deferral(JOBS_COLLECTION, key, base, decision)
 
 
 def job_key(run_id: int, job_id: int, run_attempt: int) -> str:
@@ -224,8 +263,10 @@ class NoopJobStore:
         expected_start: int,
         decision: dict[str, Any],
         next_check_at: datetime,
-    ) -> bool:
-        return False
+        slot: SlotRequest | None,
+        caps: Caps,
+    ) -> Claim:
+        return Claim("failed")
 
     async def patch(self, key: str, fields: dict[str, Any]) -> None:
         return None
@@ -372,40 +413,78 @@ class FirestoreJobStore:
         expected_start: int,
         decision: dict[str, Any],
         next_check_at: datetime,
-    ) -> bool:
-        doc = self._doc(key)
+        slot: SlotRequest | None,
+        caps: Caps,
+    ) -> Claim:
+        started = time.monotonic()
         try:
-            async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
-                snapshot = await doc.get(retry=_RETRY)
-                if not snapshot.exists or not claimable(
-                    snapshot.to_dict() or {}, expected_start
-                ):
-                    return False
-                # Conditional on the record being unchanged since it was read.
-                # No retry: a retried commit that landed would fail its own
-                # precondition, and a start must fail closed.
-                await doc.update(
-                    {
-                        # update() replaces the whole map: no stale fields
-                        # from a deferral or an earlier attempt.
-                        "decision": decision,
-                        "vm": firestore.DELETE_FIELD,
-                        "preempted": firestore.DELETE_FIELD,
-                        "errored": firestore.DELETE_FIELD,
-                        "next_check_at": next_check_at,
-                        "checks": 0,
-                    },
-                    option=self._client.write_option(
-                        last_update_time=snapshot.update_time
-                    ),
-                    retry=None,
-                )
-        except FailedPrecondition:
-            return False
+            claim, slot_result = await transact(
+                self._client,
+                self._claim_step,
+                CLAIM_TIMEOUT_SECONDS,
+                key,
+                expected_start,
+                decision,
+                next_check_at,
+                slot,
+                caps,
+                abandon_late=True,
+            )
         except Exception as exc:  # noqa: BLE001
-            _log_failure("claim_start", key, exc)
-            return False
-        return True
+            claim = Claim("failed")
+            slot_result = SlotResult("unavailable", error_class=type(exc).__name__)
+            if slot is None:
+                # With a slot it is logged as a slot decision instead:
+                # contention on the ledger isn't a failing job store.
+                _log_failure("claim_start", key, exc)
+        if slot is not None:
+            log_decision(slot, slot_result, started)
+        return claim
+
+    async def _claim_step(
+        self,
+        transaction,
+        key: str,
+        expected_start: int,
+        decision: dict[str, Any],
+        next_check_at: datetime,
+        slot: SlotRequest | None,
+        caps: Caps,
+    ) -> tuple[Claim, SlotResult]:
+        step = SlotStep(SlotResult("skipped"))
+        if slot is not None:
+            step = await read_slot(
+                transaction, self._client, slot, caps, datetime.now(UTC)
+            )
+            if step.result.outcome == "installation_full":
+                write_slot(transaction, self._client, step)
+                return Claim("installation_full"), step.result
+        doc = self._doc(key)
+        snapshot = await doc.get(transaction=transaction)
+        rec = snapshot.to_dict() or {}
+        if rec.get("decision") == decision and claimable(rec, decision["start"]):
+            # This very claim, landed on an attempt whose answer got lost.
+            return Claim("claimed"), step.result
+        if not snapshot.exists or not claimable(rec, expected_start):
+            return Claim("moved_on"), replace(step.result, outcome="moved_on")
+        write_slot(transaction, self._client, step)
+        if step.result.outcome == "pool_full":
+            # Now a waiter; the record keeps saying why it was deferred.
+            return Claim("pool_full"), step.result
+        transaction.update(
+            doc,
+            {
+                # update() replaces the whole map: no stale fields from a
+                # deferral or an earlier attempt.
+                "decision": decision,
+                "vm": firestore.DELETE_FIELD,
+                "preempted": firestore.DELETE_FIELD,
+                "errored": firestore.DELETE_FIELD,
+                "next_check_at": next_check_at,
+                "checks": 0,
+            },
+        )
+        return Claim("claimed", step.result.outcome == "granted"), step.result
 
     async def _run_query(self, operation: str, query) -> list[Record] | None:
         try:

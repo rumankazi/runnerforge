@@ -17,13 +17,16 @@ from runnerforge.slots import (
     RELEASE_HOLD,
     TOMBSTONE_TTL,
     UNKNOWN_VCPUS,
+    WAITER_TTL,
     Caps,
+    Deferral,
     FirestoreSlotLedger,
     Holder,
     Ledger,
     NoopSlotLedger,
     Released,
     SlotRequest,
+    Waiter,
     decide,
     holder_from_value,
     installation_doc,
@@ -31,6 +34,7 @@ from runnerforge.slots import (
     release,
     released_from_value,
     repair,
+    waiter_from_value,
 )
 
 NOW = datetime(2026, 11, 8, 12, 0, tzinfo=UTC)
@@ -58,6 +62,16 @@ def _req(name: str = "runnerforge-1-2-1", **kw) -> SlotRequest:
         kw.get("limit"),
         kw.get("expires_at", NOW + timedelta(hours=1)),
         kw.get("source", "webhook"),
+        kw.get("queued_at"),
+    )
+
+
+def _waiter(vcpus: int = 4, **kw) -> Waiter:
+    return Waiter(
+        kw.get("iid", 8),
+        vcpus,
+        kw.get("queued_at", NOW - timedelta(minutes=20)),
+        kw.get("seen_at", NOW - timedelta(minutes=1)),
     )
 
 
@@ -233,6 +247,103 @@ def test_decide_prunes_old_tombstones_and_regrants_a_released_name():
     assert decision.released == {}
     held = decide({"runnerforge-1-2-1": _holder("x")}, _req(), NOW, released=released)
     assert (held.outcome, held.changed) == ("held", True)
+
+
+# --- caps and waiters ---
+
+
+def test_caps_enabled_and_too_big():
+    assert not NO_CAPS.enabled and not NO_CAPS.too_big(1000)
+    assert Caps(max_total_vms=1).enabled and not Caps(max_total_vms=1).too_big(1000)
+    vcpus = Caps(max_total_vcpus=8)
+    assert vcpus.enabled
+    assert (vcpus.too_big(8), vcpus.too_big(9)) == (False, True)
+
+
+@pytest.mark.parametrize(
+    ("caps", "outcome"),
+    [
+        # One holder and one waiter of 4 vCPUs each, and a request for 4.
+        (Caps(max_total_vms=2), "pool_full"),
+        (Caps(max_total_vms=3), "granted"),
+        (Caps(max_total_vcpus=11), "pool_full"),
+        (Caps(max_total_vcpus=12), "granted"),
+    ],
+)
+def test_decide_webhook_leaves_room_for_waiters(caps, outcome):
+    decision = decide(
+        {"a": _holder("a")}, _req(), NOW, caps=caps, waiters={"w": _waiter()}
+    )
+    assert decision.outcome == outcome
+
+
+def test_decide_reconcile_ignores_waiters():
+    decision = decide(
+        {},
+        _req(source="reconcile"),
+        NOW,
+        caps=Caps(max_total_vms=1),
+        waiters={"w": _waiter()},
+    )
+    assert decision.outcome == "granted"
+    assert set(decision.waiters) == {"w"}
+
+
+def test_decide_own_waiter_doesnt_block_it():
+    decision = decide(
+        {}, _req(), NOW, caps=Caps(max_total_vms=1), waiters={"1-2-1": _waiter()}
+    )
+    assert (decision.outcome, decision.waiters) == ("granted", {})
+
+
+def test_decide_pool_full_registers_a_waiter_and_keeps_its_place():
+    caps, holders = Caps(max_total_vms=1), {"a": _holder("a")}
+    queued_at = NOW - timedelta(minutes=2)
+    first = decide(holders, _req(queued_at=queued_at), NOW, caps=caps)
+    assert (first.outcome, first.changed) == ("pool_full", True)
+    assert first.waiters == {"1-2-1": Waiter(7, 4, queued_at, NOW)}
+    later = NOW + timedelta(minutes=5)
+    again = decide(
+        holders, _req(queued_at=later), later, caps=caps, waiters=first.waiters
+    )
+    assert again.waiters == {"1-2-1": Waiter(7, 4, queued_at, later)}
+    unknown = decide(holders, _req(), NOW, caps=caps)
+    assert unknown.waiters["1-2-1"].queued_at == NOW
+
+
+def test_decide_grant_and_held_clear_the_waiter():
+    waiters = {"1-2-1": _waiter(), "w": _waiter()}
+    held = decide({"runnerforge-1-2-1": _holder("x")}, _req(), NOW, waiters=waiters)
+    assert (held.outcome, held.changed, set(held.waiters)) == ("held", True, {"w"})
+    granted = decide({}, _req(), NOW, waiters=waiters)
+    assert (granted.outcome, set(granted.waiters)) == ("granted", {"w"})
+
+
+def test_decide_stale_waiters_dont_count():
+    stale = {"w": _waiter(seen_at=NOW - WAITER_TTL)}
+    decision = decide({}, _req(), NOW, caps=Caps(max_total_vms=1), waiters=stale)
+    assert (decision.outcome, decision.waiters) == ("granted", {})
+
+
+def test_decide_caps_off_ignores_waiters():
+    waiters = {str(n): _waiter() for n in range(50)}
+    decision = decide({}, _req(), NOW, waiters=waiters)
+    assert (decision.outcome, decision.waiters) == ("granted", waiters)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        {"vcpus": "4", "queued_at": NOW, "seen_at": NOW},
+        {"vcpus": -1, "queued_at": NOW, "seen_at": NOW},
+        {"vcpus": 4, "queued_at": None, "seen_at": NOW},
+        {"vcpus": 4, "queued_at": NOW},
+    ],
+)
+def test_waiter_parse_is_tolerant(value):
+    assert waiter_from_value(value) is None
+    assert waiter_from_value(_waiter().to_value()) == _waiter()
 
 
 # --- release ---
@@ -438,97 +549,15 @@ def test_repair_of_a_current_ledger_changes_nothing():
 # --- Firestore adapter, against an in-memory fake ---
 
 
-class _Snap:
-    def __init__(self, doc_id, data):
-        self.id = doc_id
-        self._data = data
-
-    def to_dict(self):
-        return copy.deepcopy(self._data)
-
-
-class _Doc:
-    def __init__(self, db, doc_id):
-        self._db = db
-        self.id = doc_id
-
-    async def get(self, transaction=None):
-        assert transaction is not None
-        await self._db.before_read()
-        return _Snap(self.id, self._db.docs.get(self.id))
+DEFER = Deferral(
+    "jobs",
+    "1-2-1",
+    {"installation_id": 7},
+    {"kind": "deferred", "machine_type": "n2-standard-4", "spot": True},
+)
 
 
-class _Collection:
-    def __init__(self, db):
-        self._db = db
-
-    def document(self, doc_id):
-        return _Doc(self._db, doc_id)
-
-    async def stream(self, transaction=None):
-        assert transaction is not None
-        await self._db.before_read()
-        for doc_id, data in sorted(self._db.docs.items()):
-            yield _Snap(doc_id, data)
-
-
-class _Transaction:
-    def __init__(self, max_attempts):
-        self.max_attempts = max_attempts
-        self.writes = []
-
-    def set(self, ref, data):
-        self.writes.append((ref.id, data))
-
-    def delete(self, ref):
-        self.writes.append((ref.id, None))
-
-
-class _Db:
-    def __init__(self):
-        self.docs: dict = {}
-        self.transactions: list[_Transaction] = []
-        self.fail: Exception | None = None
-        self.delay = 0.0
-
-    async def before_read(self):
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        if self.fail is not None:
-            raise self.fail
-
-    def collection(self, name):
-        assert name == "capacity"
-        return _Collection(self)
-
-    def transaction(self, max_attempts):
-        transaction = _Transaction(max_attempts)
-        self.transactions.append(transaction)
-        return transaction
-
-
-@pytest.fixture
-def db(monkeypatch) -> _Db:
-    db = _Db()
-
-    def transactional(fn):
-        # Commits the writes when the function returns, like the real one.
-        async def run(transaction, *args):
-            result = await fn(transaction, *args)
-            for doc_id, data in transaction.writes:
-                if data is None:
-                    db.docs.pop(doc_id, None)
-                else:
-                    db.docs[doc_id] = copy.deepcopy(data)
-            return result
-
-        return run
-
-    monkeypatch.setattr(slots.firestore, "async_transactional", transactional)
-    return db
-
-
-def _ledger(db: _Db) -> FirestoreSlotLedger:
+def _ledger(db) -> FirestoreSlotLedger:
     return FirestoreSlotLedger(db)  # type: ignore[arg-type]
 
 
@@ -539,20 +568,22 @@ def _live(name: str, iid: int = 7) -> dict:
     ).to_value()
 
 
-async def test_acquire_unlimited_takes_one_pool_transaction(db, caplog):
+async def test_acquire_unlimited_takes_only_the_pool(db, caplog):
     with caplog.at_level(logging.INFO):
-        result = await _ledger(db).acquire(_live_req(vcpus=4), NO_CAPS)
+        result = await _ledger(db).acquire(_live_req(vcpus=4), NO_CAPS, DEFER)
     assert result.outcome == "granted"
     assert (result.holders, result.vcpus_held, result.installation_holders) == (
         1,
         4,
         None,
     )
-    assert [t.max_attempts for t in db.transactions] == [3]
+    assert [t.max_attempts for t in db.transactions] == [5]
+    assert db.read_paths == [("capacity", "pool")]
     pool = db.docs["pool"]
     assert pool["version"] == LEDGER_VERSION
     assert pool["holders"]["runnerforge-1-2-1"]["installation_id"] == 7
-    assert "inst-7" not in db.docs
+    assert pool["waiters"] == {}
+    assert "inst-7" not in db.docs and db.jobs == {}
     [record] = [r for r in caplog.records if r.message == "Slot decision"]
     assert (record.levelno, record.outcome, record.source) == (
         logging.INFO,
@@ -561,108 +592,195 @@ async def test_acquire_unlimited_takes_one_pool_transaction(db, caplog):
     )
 
 
-async def test_acquire_limited_takes_its_installation_slot_first(db):
-    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS)
+async def test_acquire_is_one_transaction_inst_then_pool(db):
+    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS, DEFER)
     assert (result.outcome, result.installation_holders, result.holders) == (
         "granted",
         1,
         1,
     )
+    assert len(db.transactions) == 1
+    assert db.read_paths == [("capacity", "inst-7"), ("capacity", "pool")]
     assert set(db.docs["inst-7"]["holders"]) == {"runnerforge-1-2-1"}
     assert db.docs["inst-7"]["installation_id"] == 7
     # A redelivery: held at both levels, nothing rewritten.
     before = copy.deepcopy(db.docs)
-    again = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS)
+    again = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS, DEFER)
     assert again.outcome == "held" and db.docs == before
 
 
-async def test_acquire_installation_full_skips_the_pool(db):
+async def test_acquire_installation_full_writes_the_deferral_and_skips_the_pool(db):
     db.docs["inst-7"] = {"holders": {"a": _live("a"), "b": _live("b")}}
-    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS)
+    db.jobs["1-2-1"] = {"open": True, "decision": {"kind": "vm_submitted"}, "x": 1}
+    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS, DEFER)
     assert (result.outcome, result.installation_holders) == ("installation_full", 2)
-    assert "pool" not in db.docs and len(db.transactions) == 1
+    # The job last: every transaction takes its documents in one order.
+    assert db.read_paths == [("capacity", "inst-7"), ("jobs", "1-2-1")]
+    assert "pool" not in db.docs
+    rec = db.jobs["1-2-1"]
+    at = rec["decision"].pop("at")
+    assert abs((datetime.now(UTC) - at).total_seconds()) < 5
+    assert rec == {
+        "installation_id": 7,
+        "open": True,
+        "x": 1,
+        "decision": {
+            "kind": "deferred",
+            "machine_type": "n2-standard-4",
+            "spot": True,
+            "reason": "limit_concurrency",
+            "active_vms": 2,
+            "source": "webhook",
+        },
+    }
 
 
-async def test_acquire_pool_held_after_an_installation_grant_reports_held(db):
-    db.docs["pool"] = {"holders": {"runnerforge-1-2-1": _live("runnerforge-1-2-1")}}
-    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS)
-    assert result.outcome == "held"
+async def test_acquire_installation_full_saves_dropped_expired_holders(db):
+    expired = _holder("old", expires_at=datetime.now(UTC)).to_value()
+    db.docs["inst-7"] = {"holders": {"a": _live("a"), "old": expired}}
+    result = await _ledger(db).acquire(_live_req(limit=1), NO_CAPS, DEFER)
+    assert result.outcome == "installation_full"
+    assert set(db.docs["inst-7"]["holders"]) == {"a"}
 
 
-async def test_acquire_pool_full_gives_the_installation_slot_back(db):
+@pytest.mark.parametrize("held", [False, True])
+async def test_acquire_pool_full_writes_deferral_and_waiter_and_no_installation_holder(
+    db, held
+):
+    holders = {"runnerforge-1-2-1": _live("runnerforge-1-2-1")} if held else {}
+    db.docs["inst-7"] = {"holders": holders}
     db.docs["pool"] = {"holders": {"a": _live("a", iid=8)}}
-    result = await _ledger(db).acquire(_live_req(limit=2), Caps(max_total_vms=1))
+    queued_at = datetime.now(UTC) - timedelta(minutes=1)
+    result = await _ledger(db).acquire(
+        _live_req(limit=2, queued_at=queued_at), Caps(max_total_vms=1), DEFER
+    )
     assert result.outcome == "pool_full"
-    assert db.docs["inst-7"]["holders"] == {}
-    # Unlimited: there was no installation slot to give back.
-    unlimited = await _ledger(db).acquire(_live_req("other"), Caps(max_total_vms=1))
-    assert unlimited.outcome == "pool_full"
+    # Untouched: there is no slot to give back.
+    assert db.docs["inst-7"] == {"holders": holders}
+    assert set(db.docs["pool"]["holders"]) == {"a"}
+    assert db.docs["pool"]["waiters"]["1-2-1"]["queued_at"] == queued_at
+    decision = db.jobs["1-2-1"]["decision"]
+    assert (decision["kind"], decision["reason"]) == ("deferred", "pool_full")
+    # Not the pool's count: that is other tenants' use.
+    assert "active_vms" not in decision
 
 
-async def test_acquire_pool_full_after_a_held_installation_slot_keeps_it(db):
-    db.docs["inst-7"] = {"holders": {"runnerforge-1-2-1": _live("runnerforge-1-2-1")}}
-    db.docs["pool"] = {"holders": {"a": _live("a", iid=8)}}
-    result = await _ledger(db).acquire(_live_req(limit=2), Caps(max_total_vms=1))
-    assert result.outcome == "pool_full"
-    assert set(db.docs["inst-7"]["holders"]) == {"runnerforge-1-2-1"}
-
-
-async def test_acquire_installation_held_pool_granted_reports_held(db):
-    """The pool step of an earlier delivery didn't land: this call didn't
-    take the installation's slot, so a later failure mustn't release it."""
-    db.docs["inst-7"] = {"holders": {"runnerforge-1-2-1": _live("runnerforge-1-2-1")}}
-    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS)
-    assert result.outcome == "held"
-    assert set(db.docs["pool"]["holders"]) == {"runnerforge-1-2-1"}
+async def test_acquire_deferral_creates_a_missing_record(db):
+    await _ledger(db).acquire(_live_req(limit=0), NO_CAPS, DEFER)
+    assert db.jobs["1-2-1"]["open"] is True
+    assert db.jobs["1-2-1"]["installation_id"] == 7
 
 
 @pytest.mark.parametrize(
-    ("first", "second", "merged"),
+    "rec",
     [
-        ("granted", "granted", "granted"),
-        ("granted", "held", "held"),
-        ("held", "granted", "held"),
-        ("held", "held", "held"),
+        {"completed": {"conclusion": "success"}},
+        {"in_progress": {"runner_name": "r"}},
+        {"open": False},
+        {"decision": {"kind": "vm_submitted", "start": 1}},
     ],
+    ids=["completed", "in-progress", "closed", "started-by-the-reconciler"],
 )
-def test_merge(first, second, merged):
-    assert slots._merge(first, second) == merged
+async def test_acquire_writes_nothing_for_a_job_that_moved_on(db, rec):
+    db.docs["pool"] = {"holders": {"a": _live("a", iid=8)}}
+    db.jobs["1-2-1"] = rec
+    before = copy.deepcopy(db.collections)
+    result = await _ledger(db).acquire(_live_req(), Caps(max_total_vms=1), DEFER)
+    assert result.outcome == "moved_on"
+    assert db.collections == before
 
 
-async def test_drop_installation_holder_writes_only_on_change(db):
+@pytest.mark.parametrize("level", ["inst-7", "pool"])
+async def test_acquire_heals_a_holder_missing_at_one_level_and_reports_held(db, level):
+    """This call didn't take the slot, so a later failure mustn't release it."""
+    db.docs[level] = {"holders": {"runnerforge-1-2-1": _live("runnerforge-1-2-1")}}
+    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS, DEFER)
+    assert result.outcome == "held"
+    for doc in ("inst-7", "pool"):
+        assert set(db.docs[doc]["holders"]) == {"runnerforge-1-2-1"}
+
+
+async def test_three_concurrent_acquires_under_a_limit_of_two(db):
     ledger = _ledger(db)
-    transaction = db.transaction(1)
-    await ledger._drop_installation_holder(transaction, _live_req())
-    assert transaction.writes == []
+    results = await asyncio.gather(
+        *(
+            ledger.acquire(
+                _live_req(f"vm-{n}", job_key=f"job-{n}", limit=2),
+                NO_CAPS,
+                Deferral("jobs", f"job-{n}", {}, {"kind": "deferred"}),
+            )
+            for n in range(3)
+        )
+    )
+    assert sorted(r.outcome for r in results) == [
+        "granted",
+        "granted",
+        "installation_full",
+    ]
+    # They did collide: a transaction ran more than once.
+    assert max(t.attempts for t in db.transactions) > 1
+    assert len(db.docs["inst-7"]["holders"]) == len(db.docs["pool"]["holders"]) == 2
+    [deferred] = [n for n, r in enumerate(results) if r.outcome != "granted"]
+    assert set(db.jobs) == {f"job-{deferred}"}
 
 
 async def test_acquire_failure_is_unavailable_and_logged_by_class(db, caplog):
     db.fail = RuntimeError("secret detail")
     with caplog.at_level(logging.INFO):
-        result = await _ledger(db).acquire(_live_req(), NO_CAPS)
+        result = await _ledger(db).acquire(_live_req(), NO_CAPS, DEFER)
     assert (result.outcome, result.error_class) == ("unavailable", "RuntimeError")
     [record] = [r for r in caplog.records if r.message == "Slot decision"]
     assert record.levelno == logging.WARNING
     assert "secret detail" not in caplog.text
 
 
-async def test_acquire_refuses_a_newer_ledger(db):
-    db.docs["pool"] = {"version": LEDGER_VERSION + 1, "holders": {}}
-    result = await _ledger(db).acquire(_live_req(), NO_CAPS)
+@pytest.mark.parametrize("doc", ["pool", "inst-7"])
+async def test_acquire_refuses_a_newer_ledger(db, doc):
+    newer = {"version": LEDGER_VERSION + 1, "holders": {}}
+    db.docs[doc] = dict(newer)
+    result = await _ledger(db).acquire(_live_req(limit=2), NO_CAPS, DEFER)
     assert (result.outcome, result.error_class) == ("unavailable", "NewerLedger")
-    assert db.docs["pool"] == {"version": LEDGER_VERSION + 1, "holders": {}}
+    assert db.docs == {doc: newer}
 
 
-async def test_acquire_is_bounded_and_finishes_in_the_background(db, monkeypatch):
-    monkeypatch.setattr(slots, "ACQUIRE_TIMEOUT_SECONDS", 0.01)
+async def test_sync_waiters_refuses_a_newer_ledger(db, caplog):
+    newer = {"version": LEDGER_VERSION + 1, "waiters": {"gone": _live_waiter(6)}}
+    db.docs["pool"] = copy.deepcopy(newer)
+    await _ledger(db).sync_waiters({"new": _waiter()}, datetime.now(UTC))
+    assert db.docs["pool"] == newer
+    [record] = [r for r in caplog.records if r.message == "Slot waiters sync failed"]
+    assert record.error_class == "NewerLedger"
+
+
+async def test_acquire_past_its_bound_never_commits(db):
+    """The webhook has answered without the slot by then: a deferral landing
+    now would contradict it."""
     db.delay = 0.05
-    result = await _ledger(db).acquire(_live_req(), NO_CAPS)
+    result = await _ledger(db).acquire(_live_req(), NO_CAPS, DEFER, 0.01)
     assert (result.outcome, result.error_class) == ("unavailable", "TimeoutError")
     assert len(slots._background) == 1
     await asyncio.sleep(0.1)
-    # It committed after all: a stray holder, which repair handles.
     assert slots._background == set()
-    assert "runnerforge-1-2-1" in db.docs["pool"]["holders"]
+    assert db.docs == {} and db.transactions[0].writes != []
+
+
+async def test_a_cancelled_acquire_never_commits(db):
+    db.delay = 0.05
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.01):
+            await _ledger(db).acquire(_live_req(), NO_CAPS, DEFER)
+    await asyncio.sleep(0.1)
+    assert slots._background == set() and db.docs == {}
+
+
+async def test_release_past_its_bound_still_commits(db, monkeypatch):
+    monkeypatch.setattr(slots, "RELEASE_TIMEOUT_SECONDS", 0.01)
+    db.docs["pool"] = {"holders": {"vm": _live("vm")}}
+    db.delay = 0.03
+    await _ledger(db).release("vm", 7)
+    assert "vm" in db.docs["pool"]["holders"]
+    await asyncio.sleep(0.15)
+    assert db.docs["pool"]["holders"] == {}
 
 
 async def test_a_bounded_call_that_fails_later_is_not_reported_twice(db, monkeypatch):
@@ -784,11 +902,90 @@ async def test_apply_repair_failure_is_logged(db, caplog):
     assert record.error_class == "NewerLedger"
 
 
+async def test_apply_repair_reports_holders_per_installation(db):
+    db.docs["pool"] = {"holders": {"a": _live("a"), "b": _live("b")}}
+    result = await _ledger(db).apply_repair(
+        [_vm("c", iid="8")],
+        set(),
+        datetime.now(UTC),
+        vcpus_of=_vcpus,
+        vm_lifetime=LIFETIME,
+    )
+    assert result.by_installation == {7: 2, 8: 1}
+
+
+def _live_waiter(seen_minutes_ago: int = 1) -> dict:
+    now = datetime.now(UTC)
+    return _waiter(
+        queued_at=now - timedelta(hours=1),
+        seen_at=now - timedelta(minutes=seen_minutes_ago),
+    ).to_value()
+
+
+async def test_release_and_repair_keep_waiters(db):
+    """Both rewrite the pool's whole document."""
+    waiters = {"w": _live_waiter()}
+    db.docs["pool"] = {"holders": {"vm": _live("vm")}, "waiters": waiters}
+    await _ledger(db).release("vm", 7)
+    assert db.docs["pool"]["holders"] == {}
+    assert db.docs["pool"]["waiters"] == waiters
+    await _ledger(db).apply_repair(
+        [_vm("a")], set(), datetime.now(UTC), vcpus_of=_vcpus, vm_lifetime=LIFETIME
+    )
+    assert set(db.docs["pool"]["holders"]) == {"a"}
+    assert db.docs["pool"]["waiters"] == waiters
+
+
+async def test_sync_waiters_refreshes_adds_keeps_recent_and_drops(db):
+    recent = _live_waiter(0)
+    since = datetime.now(UTC) - timedelta(minutes=2)
+    # `_live` holders carry a time: one from before `since`, one after.
+    earlier = {**_live("a"), "job_key": "displaced", "at": since - timedelta(hours=1)}
+    started = {**_live("b"), "job_key": "started", "at": since + timedelta(minutes=1)}
+    poison = {"job_key": "poison"}
+    db.docs["pool"] = {
+        "holders": {"a": earlier, "b": started, "c": poison},
+        "waiters": {
+            "waiting": _live_waiter(6),
+            "recent": recent,
+            "gone": _live_waiter(6),
+            "poison": "x",
+        },
+    }
+    queued_at = db.docs["pool"]["waiters"]["waiting"]["queued_at"]
+    place = _waiter(2, iid=7)
+    await _ledger(db).sync_waiters(
+        {key: place for key in ("waiting", "lost", "displaced", "started")}, since
+    )
+    pool = db.docs["pool"]
+    # Its earlier VM holds a slot under `displaced`, but another job has it.
+    # `started` got its own after it was read as waiting.
+    assert set(pool["waiters"]) == {"waiting", "recent", "lost", "displaced"}
+    assert pool["waiters"]["waiting"]["seen_at"] > since
+    assert pool["waiters"]["waiting"]["queued_at"] == queued_at
+    lost = pool["waiters"]["lost"]
+    assert (lost["installation_id"], lost["vcpus"]) == (7, 2)
+    assert lost["queued_at"] == place.queued_at and lost["seen_at"] > since
+    assert pool["waiters"]["recent"] == recent
+    assert pool["holders"] == {"a": earlier, "b": started, "c": poison}
+    # Nothing to refresh or drop: no write.
+    await _ledger(db).sync_waiters({}, since)
+    assert db.transactions[-1].writes == []
+
+
+async def test_sync_waiters_failure_is_logged(db, caplog):
+    db.fail = RuntimeError("down")
+    await _ledger(db).sync_waiters({}, NOW)
+    [record] = [r for r in caplog.records if r.message == "Slot waiters sync failed"]
+    assert record.error_class == "RuntimeError"
+
+
 async def test_noop_ledger():
     ledger = NoopSlotLedger()
     assert not ledger.enabled
-    assert (await ledger.acquire(_live_req(), NO_CAPS)).outcome == "skipped"
+    assert (await ledger.acquire(_live_req(), NO_CAPS, DEFER)).outcome == "skipped"
     assert await ledger.release("vm", 7) is None
+    assert await ledger.sync_waiters({}, NOW) is None
     assert (
         await ledger.apply_repair([], set(), NOW, vcpus_of=_vcpus, vm_lifetime=LIFETIME)
         is None

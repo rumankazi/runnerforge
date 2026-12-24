@@ -11,9 +11,18 @@ import pytest
 from runnerforge import reconcile
 from runnerforge.admission import ALLOWLISTED, Admission
 from runnerforge.github_client import JobNotFound
+from runnerforge.job_store import FirestoreJobStore
 from runnerforge.models import GitHubJob, RunnerForgeVmLabels, VmInfo
 from runnerforge.reconcile import run_reconcile
 from runnerforge.registry import BETA_DEFAULTS, Limits, RegistryEntry
+from runnerforge.slots import (
+    EXPIRY_SLACK,
+    NO_CAPS,
+    Caps,
+    Deferral,
+    FirestoreSlotLedger,
+    SlotRequest,
+)
 
 NOW = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 IID = 7
@@ -92,10 +101,11 @@ class FakeRegistry:
 
 
 @pytest.fixture
-def world(monkeypatch, fake_job_store):
+def world(monkeypatch, fake_job_store, fake_slot_ledger):
     class World:
         def __init__(self) -> None:
             self.store = fake_job_store
+            self.ledger = fake_slot_ledger
             self.vms: list[VmInfo] = []
             self.registry = FakeRegistry()
             self.admission = {IID: LIMITED}
@@ -125,9 +135,9 @@ def world(monkeypatch, fake_job_store):
         return world.admission[iid]
 
     monkeypatch.setattr(reconcile, "decide_admission", decide)
-    monkeypatch.setattr(
-        reconcile, "active_vm_names", AsyncMock(side_effect=lambda iid: world.active)
-    )
+    fake_slot_ledger.held = lambda deleted: {
+        iid: len(world.active - deleted) for iid in world.admission
+    }
     monkeypatch.setattr(
         reconcile, "get_installation_token", AsyncMock(return_value="ghs")
     )
@@ -258,7 +268,6 @@ async def test_an_unlimited_installation_starts_its_deferred_jobs(world, monkeyp
     result = await run_reconcile(NOW)
 
     assert result.started == 2
-    reconcile.active_vm_names.assert_not_awaited()
     assert (
         _spec(world).max_run_duration
         == reconcile.vm_settings(reconcile.resolve_labels(["small"]), None)[1]
@@ -548,7 +557,7 @@ async def test_a_lost_vm_of_an_installation_no_longer_admitted_is_left_alone(wor
 
 
 async def test_a_lost_claim_starts_nothing(world):
-    world.store.claim_result = False
+    world.store.claim_results = ["moved_on"]
     world.store.by_installation[IID] = [_deferred(1)]
 
     result = await run_reconcile(NOW)
@@ -639,18 +648,6 @@ async def test_lookups_are_bounded_per_free_slot(world, monkeypatch):
 
     # 2 free slots x 1 lookup each.
     assert world.job.await_count == 2
-
-
-async def test_a_failed_capacity_check_skips_the_installation(world, caplog):
-    reconcile.active_vm_names.side_effect = RuntimeError("gce down")
-    world.store.by_installation[IID] = [_deferred(1)]
-
-    with caplog.at_level(logging.WARNING):
-        result = await run_reconcile(NOW)
-
-    assert result.started == 0
-    failed = next(r for r in caplog.records if r.message == "Capacity check failed")
-    assert failed.error_class == "RuntimeError"
 
 
 async def test_a_record_without_a_repo_is_skipped(world):
@@ -902,15 +899,23 @@ async def test_the_batch_marks_jobs_the_pass_wont_start_stuck(
     world.preempted.assert_awaited_once_with("runnerforge-100-1-1")
 
 
-# --- slot ledger (ADR-020 step 5, release 1: shadow) ---
+# --- slot ledger (ADR-020 step 5) ---
+
+CAPS = Caps(max_total_vms=10, max_total_vcpus=32)
 
 
-async def test_a_start_takes_a_slot_after_its_claim(world, fake_slot_ledger):
+def _second_installation(world, *jobs, admission=LIMITED) -> None:
+    world.registry.rows[8] = RegistryEntry(8, "approved", "active", NOW)
+    world.admission[8] = admission
+    world.store.by_installation[8] = list(jobs)
+
+
+async def test_a_start_claims_its_slot(world):
     world.store.by_installation[IID] = [_deferred(1)]
 
     await run_reconcile(NOW)
 
-    [(req, caps)] = fake_slot_ledger.acquired
+    [(req, caps)] = world.store.slots
     assert (req.vm_name, req.installation_id, req.job_key, req.source) == (
         "runnerforge-100-1-1",
         IID,
@@ -919,44 +924,400 @@ async def test_a_start_takes_a_slot_after_its_claim(world, fake_slot_ledger):
     )
     # small: 2 vCPUs; BETA_DEFAULTS allows 2 VMs.
     assert (req.vcpus, req.per_installation) == (2, BETA_DEFAULTS.max_concurrent_vms)
-    assert caps == reconcile.NO_CAPS
+    assert req.queued_at == NOW - timedelta(minutes=30)
+    # Not before the VM's own cap: the next acquire would drop its holder.
+    runtime = _spec(world).max_run_duration
+    assert runtime >= timedelta(minutes=BETA_DEFAULTS.max_runtime_minutes)
+    expected = datetime.now(UTC) + runtime + EXPIRY_SLACK
+    assert abs((req.expires_at - expected).total_seconds()) < 5
+    assert caps == NO_CAPS
     assert world.submit.await_count == 1
+    # Not a second time, on its own.
+    assert world.ledger.acquired == []
 
 
-async def test_an_unlimited_start_asks_without_a_limit(
-    world, fake_slot_ledger, monkeypatch
-):
+async def test_an_unlimited_start_asks_without_a_limit(world):
     world.admission[IID] = UNLIMITED
-    world.store.by_installation[IID] = [_deferred(1)]
+    key, rec = _deferred(1)
+    del rec["queued_at"]
+    world.store.by_installation[IID] = [(key, rec)]
 
     await run_reconcile(NOW)
 
-    [(req, _)] = fake_slot_ledger.acquired
-    assert req.per_installation is None
+    [(req, _)] = world.store.slots
+    assert (req.per_installation, req.queued_at) == (None, None)
 
 
-@pytest.mark.parametrize("outcome", ["installation_full", "unavailable"])
-async def test_slot_outcomes_dont_stop_a_start_yet(world, fake_slot_ledger, outcome):
-    fake_slot_ledger.outcome = outcome
+async def test_free_slots_come_from_the_repaired_ledger(world):
+    world.ledger.held = lambda deleted: {IID: 1, 8: 5}
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 1  # 1 of 2 slots was held
+
+
+@pytest.mark.parametrize("admission", [LIMITED, UNLIMITED])
+async def test_repair_failure_skips_limited_and_unlimited_tenants(
+    world, caplog, admission
+):
+    world.admission[IID] = admission
+    world.ledger.held = None
+    world.store.by_installation[IID] = [_deferred(1)]
+
+    with caplog.at_level(logging.WARNING):
+        result = await run_reconcile(NOW)
+
+    assert result.started == 0
+    world.job.assert_not_awaited()
+    failed = next(r for r in caplog.records if r.message == "Capacity check failed")
+    assert (failed.installation_id, failed.reason) == (IID, "ledger_unavailable")
+    # Still deferred: the next run asks again.
+    assert world.store.patches == []
+
+
+async def test_repair_failure_still_starts_the_owners_jobs_without_a_slot(world):
+    world.admission[IID] = ALLOWLISTED
+    world.ledger.held = None
+    world.store.by_installation[IID] = [_submitted(1), _deferred(2)]
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 2
+    assert world.store.slots == [(None, NO_CAPS), (None, NO_CAPS)]
+
+
+async def test_repair_failure_with_caps_on_starts_nothing_for_the_owner(
+    world, monkeypatch
+):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.admission[IID] = ALLOWLISTED
+    world.ledger.held = None
     world.store.by_installation[IID] = [_deferred(1)]
 
     result = await run_reconcile(NOW)
 
-    assert result.started == 1
+    assert result.started == 0
+    # And the waiters keep their places: nothing says who still waits.
+    assert world.ledger.synced == []
+
+
+async def test_owner_claim_failure_retries_without_a_slot(world):
+    world.admission[IID] = ALLOWLISTED
+    world.store.claim_results = ["failed"]
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 2
+    # Job 1 with a slot, then without; job 2 doesn't ask the ledger again.
+    assert [slot is None for slot, _ in world.store.slots] == [False, True, True]
+
+
+async def test_owner_failing_both_claims_is_left_for_the_next_run(world):
+    world.admission[IID] = ALLOWLISTED
+    world.store.claim_results = ["failed", "failed"]
+    key, rec = _deferred(1)
+    world.store.by_installation[IID] = [(key, rec), _deferred(2)]
+    world.store.due = [(key, rec)]
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 0
+    assert len(world.store.slots) == 2
+    world.submit.assert_not_awaited()
+    # A claim may have landed: the batch leaves its stale copy alone.
+    assert result.checked == 0
+
+
+async def test_a_limited_tenants_claim_failure_ends_only_its_own_turn(world):
+    """It may be contention on that tenant's own document."""
+    world.store.claim_results = ["failed"]
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+    _second_installation(world, _deferred(3, iid=8), _deferred(4, iid=8))
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 2
+    assert [c[0] for c in world.store.claims] == [_key(3), _key(4)]
 
 
 @pytest.mark.parametrize(
-    ("stage", "outcome", "released"),
+    ("first", "failures"),
+    [(LIMITED, 2), (UNLIMITED, 1)],
+    ids=["second-installation", "pool-only"],
+)
+async def test_a_failing_ledger_stops_later_tenants(world, first, failures):
+    world.admission[IID] = first
+    world.store.claim_results = ["failed"] * failures
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+    _second_installation(world, _deferred(3, iid=8))
+    world.registry.rows[9] = RegistryEntry(9, "approved", "active", NOW)
+    world.admission[9] = LIMITED
+    world.store.by_installation[9] = [_deferred(4, iid=9)]
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 0
+    # No GitHub call either, for a job that can't start.
+    assert len(world.store.slots) == world.job.await_count == failures
+
+
+async def test_installation_full_ends_its_turn(world):
+    """A webhook took the slot since the repair."""
+    world.store.claim_results = ["installation_full"]
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+    _second_installation(world, _deferred(3, iid=8))
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 1
+    assert [c[0] for c in world.store.claims] == [_key(3)]
+    assert len(world.store.slots) == 2
+    assert world.store.patches == []
+
+
+async def test_pool_full_stops_the_pass(world, monkeypatch):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.store.claim_results = ["pool_full"]
+    world.store.by_installation[IID] = [_deferred(1, minutes_ago=50)]
+    _second_installation(world, _deferred(3, iid=8))
+
+    result = await run_reconcile(NOW)
+
+    # Not even a job that might fit: first come, first served.
+    assert result.started == 0
+    assert world.store.slots[0][1] == CAPS
+    assert len(world.store.slots) == 1
+
+
+async def test_caps_on_serves_the_oldest_first_across_installations(world, monkeypatch):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    undated = _deferred(5)
+    del undated[1]["queued_at"]
+    world.admission[IID] = UNLIMITED
+    world.store.by_installation[IID] = [
+        _deferred(1, minutes_ago=60),
+        _deferred(2, minutes_ago=50),
+        undated,
+    ]
+    _second_installation(
+        world, _deferred(3, minutes_ago=40, iid=8), _deferred(4, minutes_ago=30, iid=8)
+    )
+
+    await run_reconcile(NOW)
+
+    assert [c[0] for c in world.store.claims] == [_key(n) for n in (1, 2, 3, 4, 5)]
+
+
+async def test_caps_off_keeps_round_robin(world):
+    world.store.by_installation[IID] = [
+        _deferred(1, minutes_ago=60),
+        _deferred(2, minutes_ago=50),
+    ]
+    _second_installation(world, _deferred(3, minutes_ago=40, iid=8))
+
+    await run_reconcile(NOW)
+
+    assert [c[0] for c in world.store.claims] == [_key(1), _key(3), _key(2)]
+
+
+async def test_waiters_synced_only_with_caps_on(world, monkeypatch):
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2), _deferred(3)]
+
+    await run_reconcile(NOW)
+    assert world.ledger.synced == []
+
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.store.claim_results = ["pool_full"]
+    before = datetime.now(UTC)
+    await run_reconcile(NOW)
+
+    # The tenant has 2 free slots, so its third job isn't one the pool is
+    # holding up.
+    [(keep, since)] = world.ledger.synced
+    assert set(keep) == {_key(1), _key(2)}
+    place = keep[_key(2)]
+    assert (place.installation_id, place.vcpus) == (IID, 2)
+    assert place.queued_at == NOW - timedelta(minutes=30)
+    assert before <= since <= datetime.now(UTC)
+
+
+async def test_waiters_are_synced_when_paused_for_quota(world, monkeypatch):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.active = {"a"}
+    world.store.by_installation[IID] = [
+        _capacity_failed(1, 2, code="QUOTA_EXCEEDED"),
+        _deferred(2),
+    ]
+
+    await run_reconcile(NOW)
+
+    [(keep, _)] = world.ledger.synced
+    assert set(keep) == {_key(1)}
+
+
+async def test_waiters_keep_their_places_after_a_failed_claim(world, monkeypatch):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.store.claim_results = ["failed"]
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+
+    await run_reconcile(NOW)
+
+    [(keep, _)] = world.ledger.synced
+    assert set(keep) == {_key(1), _key(2)}
+
+
+async def test_waiters_are_not_synced_once_the_ledger_failed(world, monkeypatch):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.admission[IID] = UNLIMITED
+    world.store.claim_results = ["failed"]
+    world.store.by_installation[IID] = [_deferred(1)]
+    _second_installation(world, _deferred(2, iid=8))
+
+    await run_reconcile(NOW)
+
+    assert world.ledger.synced == []
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_waiters_keep_their_places_after_an_error(world, monkeypatch, started):
+    """Only a job whose start was claimed leaves the queue."""
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    broken = world.submit if started else world.job
+    broken.side_effect = RuntimeError("down")
+    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
+
+    await run_reconcile(NOW)
+
+    [(keep, _)] = world.ledger.synced
+    assert set(keep) == ({_key(2)} if started else {_key(1), _key(2)})
+
+
+async def test_jobs_that_cant_start_hold_no_room(world, monkeypatch):
+    monkeypatch.setattr(reconcile, "CAPS", CAPS)
+    world.admission[IID] = UNLIMITED
+    world.store.claim_results = ["pool_full"]
+    undated = _deferred(2)
+    del undated[1]["queued_at"]
+    world.store.by_installation[IID] = [
+        _deferred(1, minutes_ago=60),
+        undated,
+        _deferred(3, labels=["runnerforge", "small", "large"]),
+        _deferred(4, labels=["runnerforge", "n2-standard-64"]),
+    ]
+
+    await run_reconcile(NOW)
+
+    [(keep, _)] = world.ledger.synced
+    assert set(keep) == {_key(1), _key(2)}
+    assert keep[_key(2)].queued_at == NOW
+
+
+@pytest.mark.parametrize("free", [10, 3])
+async def test_a_backlog_longer_than_a_run_keeps_its_places(
+    world, monkeypatch, db, free
+):
+    """On the real ledger and claims: a pass starts 10 jobs at most, and the
+    rest still come before newer webhooks."""
+    caps = Caps(max_total_vms=10)
+    monkeypatch.setattr(reconcile, "CAPS", caps)
+    ledger = FirestoreSlotLedger(db)
+    monkeypatch.setattr("runnerforge.slots._ledger", ledger)
+    monkeypatch.setattr(world.store, "claim_start", FirestoreJobStore(db).claim_start)
+    world.admission[IID] = UNLIMITED
+    jobs = [_deferred(n, minutes_ago=100 - n) for n in range(25)]
+    world.store.by_installation[IID] = jobs
+    db.jobs.update(dict(jobs))
+
+    async def acquire(name: str) -> str:
+        now = datetime.now(UTC)
+        req = SlotRequest(
+            f"vm-{name}", 8, name, 2, None, now + timedelta(hours=1), "webhook", now
+        )
+        deferral = Deferral("jobs", name, {}, {"kind": "deferred"})
+        return (await ledger.acquire(req, caps, deferral)).outcome
+
+    for n in range(10 - free):
+        assert await acquire(f"busy-{n}") == "granted"
+    # No waiters at all: places lost once are restored.
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == free
+    waiting = {key for key, _ in jobs[free:]}
+    assert set(db.docs["pool"]["waiters"]) == waiting
+    # Every VM ends, and the older jobs still go first.
+    db.docs["pool"]["holders"] = {}
+    assert await acquire("newer") == "pool_full"
+    world.store.by_installation[IID] = [
+        (key, db.jobs[key]) for key, _ in jobs if key in waiting
+    ]
+    assert (await run_reconcile(NOW)).started == 10
+    # (`newer` has no open record here, so it isn't waiting any more.)
+    left = {key for key, _ in jobs[free + 10 :]}
+    assert set(db.docs["pool"]["waiters"]) == left
+
+
+@pytest.mark.parametrize(
+    ("reason", "age", "started"),
     [
-        ("token", "granted", True),
-        ("token", "held", False),
-        ("gce_insert", "granted", False),
+        ("slots_unavailable", 1, 0),
+        ("slots_unavailable", 4, 1),
+        ("limit_concurrency", 1, 1),
     ],
 )
-async def test_a_failed_start_releases_only_a_slot_it_took_before_any_vm(
-    world, fake_slot_ledger, stage, outcome, released
+async def test_a_deferral_its_webhook_may_still_overwrite_is_given_time(
+    world, reason, age, started
 ):
-    fake_slot_ledger.outcome = outcome
+    decision = {
+        "kind": "deferred",
+        "reason": reason,
+        "at": NOW - timedelta(minutes=age),
+    }
+    world.store.by_installation[IID] = [(_key(1), _record(1, decision=decision))]
+
+    assert (await run_reconcile(NOW)).started == started
+
+
+@pytest.mark.parametrize("admission", [UNLIMITED, ALLOWLISTED])
+async def test_displaced_job_restart_takes_a_slot(world, admission):
+    """#447's restarts go through the same claim as deferrals."""
+    world.admission[IID] = admission
+    world.store.by_installation[IID] = [_submitted(1)]
+
+    result = await run_reconcile(NOW)
+
+    assert result.started == 1
+    [(req, _)] = world.store.slots
+    assert (req.vm_name, req.per_installation) == ("runnerforge-100-1-1-r1", None)
+
+
+async def test_a_job_bigger_than_the_vcpu_cap_is_rejected_by_the_pass(
+    world, monkeypatch
+):
+    monkeypatch.setattr(reconcile, "CAPS", Caps(max_total_vcpus=1))
+    world.admission[IID] = ALLOWLISTED
+    world.store.by_installation[IID] = [_deferred(1)]
+
+    await run_reconcile(NOW)
+
+    [(_, fields)] = world.store.patches
+    assert (fields["decision"]["kind"], fields["decision"]["reason"]) == (
+        "rejected",
+        "limit_size",
+    )
+    assert world.store.slots == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "granted", "released"),
+    [("token", True, True), ("token", False, False), ("gce_insert", True, False)],
+)
+async def test_token_failure_releases_only_a_granted_claim(
+    world, stage, granted, released
+):
+    world.store.slot_granted = granted
 
     async def fail(spec, on_error):
         exc = RuntimeError("down")
@@ -969,24 +1330,4 @@ async def test_a_failed_start_releases_only_a_slot_it_took_before_any_vm(
     await run_reconcile(NOW)
 
     expected = [("runnerforge-100-1-1", IID, True)] if released else []
-    assert fake_slot_ledger.released == expected
-
-
-async def test_after_the_ledger_fails_later_starts_skip_it(
-    world, fake_slot_ledger, caplog
-):
-    fake_slot_ledger.outcome = "unavailable"
-    world.active = set()
-    world.store.by_installation[IID] = [_deferred(1), _deferred(2)]
-
-    with caplog.at_level(logging.INFO):
-        result = await run_reconcile(NOW)
-
-    assert result.started == 2
-    assert len(fake_slot_ledger.acquired) == 1
-    [record] = [r for r in caplog.records if r.message == "Slot decision"]
-    assert (record.outcome, record.reason, record.vm_name) == (
-        "skipped",
-        "ledger_unavailable",
-        "runnerforge-100-2-1",
-    )
+    assert world.ledger.released == expected
