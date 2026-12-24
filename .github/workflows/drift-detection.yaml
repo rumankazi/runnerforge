@@ -9,7 +9,7 @@ permissions: {}
 
 concurrency:
   group: terraform-drift
-  cancel-in-progress: true   # newer scheduled run replaces stale one
+  cancel-in-progress: false   # a run cancelled mid-plan leaves the state locked
 
 env:
   WIF_PROVIDER: projects/8547588670/locations/global/workloadIdentityPools/github/providers/github
