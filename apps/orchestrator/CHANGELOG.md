@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.1](https://github.com/rumankazi/runnerforge/compare/orchestrator-v0.31.0...orchestrator-v0.31.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **orchestrator:** start a new VM for unlimited installations' jobs left without one ([#447](https://github.com/rumankazi/runnerforge/issues/447)) ([168ab9e](https://github.com/rumankazi/runnerforge/commit/168ab9e8908a4a3d8c3c679162fcfa45d6e0a9d9))
+
 ## [0.31.0](https://github.com/rumankazi/runnerforge/compare/orchestrator-v0.30.2...orchestrator-v0.31.0) (2026-12-23)
 
 
