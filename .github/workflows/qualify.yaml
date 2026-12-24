@@ -12,7 +12,10 @@ permissions:
 
 concurrency:
   group: qualify-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancelling a run mid-plan leaves the Terraform state locked, and every later
+  # plan and apply then fails until someone removes the lock by hand. A newer push
+  # waits for the running one instead; only the newest waiting run is kept.
+  cancel-in-progress: false
 
 jobs:
   preflight:
