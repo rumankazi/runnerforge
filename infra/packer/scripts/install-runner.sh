@@ -12,12 +12,27 @@
 #   4. Run the runner's own dependency installer (still root).
 #   5. Hand off ownership of /home/runner to the runner user.
 #   6. Install Docker for workflows that use it.
+#   7. Install the Cloud Ops Agent.
+#   8. Turn off background updates and Ubuntu's user-namespace restriction.
+#   9. Shrink the image.
 
 set -euo pipefail # exit on error, undefined var, pipe failure
 
 # --- Pinned versions ---
 RUNNER_VERSION="2.339.1" # check https://github.com/actions/runner/releases
 RUNNER_ARCH="x64"        # or arm64
+
+# --- 0. Let the build VM's first boot finish ---
+# cloud-init and unattended-upgrades use apt right after boot. Wait for the
+# first, and for the apt lock instead of failing on it. The lock setting is
+# removed again in step 9. cloud-init exits non-zero on mere warnings.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_SUSPEND=1 # no service restarts in the middle of the build
+APT_LOCK_CONF=/etc/apt/apt.conf.d/99-packer-lock-timeout
+echo 'DPkg::Lock::Timeout "300";' > "$APT_LOCK_CONF"
+if command -v cloud-init > /dev/null; then
+  timeout 300 cloud-init status --wait || true
+fi
 
 # --- 1. Create runner user ---
 # --create-home creates /home/runner/ with default skeleton files
@@ -49,7 +64,7 @@ apt-get install --yes \
 # toolchains (setup-* actions, mise, version managers) need to START, plus a
 # compiler, because `runner` has no sudo and can't apt-get them in a job. It
 # does NOT carry the toolchains themselves.
-# Some of these are in the debian-12 base today; they are listed anyway so a
+# Some of these are in the Ubuntu base today; they are listed anyway so a
 # base-image change can't drop them silently. Keep this list in sync with
 # ESSENTIAL_PACKAGES in .github/workflows/scripts/smoke-test.sh.
 #   libatomic1      official Node builds (v25+) link libatomic.so.1
@@ -127,9 +142,28 @@ rm add-google-cloud-ops-agent-repo.sh
 # Allow the runner user to run docker without sudo.
 usermod --append --groups docker runner
 
-# --- 8. Shrink the image ---
-# Downloaded .debs and package lists aren't needed at runtime; the boot disk
-# is 10 GB and also holds /var/lib/docker.
+# --- 8. Settings for a VM that runs one job ---
+# Updates come with the next image. In a job they'd only take CPU, disk and
+# the apt lock.
+systemctl mask \
+  apt-daily.timer apt-daily.service \
+  apt-daily-upgrade.timer apt-daily-upgrade.service \
+  unattended-upgrades.service
+if command -v snap > /dev/null; then
+  snap refresh --hold
+fi
+
+# Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, which
+# breaks browser sandboxes (Chrome, Playwright, Electron) and rootless
+# builds. Debian 12 allowed them. The VM is the security boundary here, and
+# `runner` is root-equivalent anyway through the docker group.
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' \
+  > /etc/sysctl.d/99-runnerforge-userns.conf
+
+# --- 9. Shrink the image ---
+# Downloaded .debs and package lists aren't needed at runtime, and the boot
+# disk is only 10 GB. (Docker's storage and _work are on the data disk.)
+rm "$APT_LOCK_CONF"
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 

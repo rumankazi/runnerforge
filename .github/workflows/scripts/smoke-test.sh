@@ -20,6 +20,8 @@ ESSENTIAL_COMMANDS=(
 )
 # Official Node builds are what broke (libatomic.so.1); run the newest v26.
 NODE_DIST=https://nodejs.org/dist/latest-v26.x
+# setup-python only has builds for Ubuntu; this is the list it picks from.
+PYTHON_MANIFEST=https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json
 
 as_runner() {
   sudo -u runner -H bash -c "$1" 2>&1
@@ -97,10 +99,44 @@ grep " $tarball\$" SHASUMS256.txt | sha256sum --check --status \
 tar --extract --xz --file "$tarball"
 "${tarball%.tar.xz}/bin/node" --version
 '
-# timeout keeps a stall inside the workflow's 5-minute serial poll, so it
+# timeout keeps a stall inside the workflow's 8-minute serial poll, so it
 # still ends in SMOKE_NOK with a reason.
-if ! out=$(timeout 150 sudo -u runner -H bash -c "$node_check" 2>&1); then
-  reasons+="- Official Node build (latest v26) didn't run: ${out:-timed out after 150 s}\n"
+if ! out=$(timeout 100 sudo -u runner -H bash -c "$node_check" 2>&1); then
+  reasons+="- Official Node build (latest v26) didn't run: ${out:-timed out after 100 s}\n"
+fi
+
+# Same for Python: install the newest stable 3.13 that setup-python would
+# pick for this OS version, the way it does, and load the modules that need
+# system libraries.
+python_check='
+set -euo pipefail
+d=$(mktemp -d)
+trap "rm -rf \"$d\"" EXIT
+cd "$d"
+get() { curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 --retry 2 --retry-connrefused --output "$1" "$2"; }
+get manifest.json "'"$PYTHON_MANIFEST"'" || { echo "download of the manifest failed"; exit 1; }
+os_version=$(. /etc/os-release && echo "$VERSION_ID")
+url=$(jq --raw-output --arg os "$os_version" "[.[] | select(.stable and (.version | startswith(\"3.13.\"))) | .files[]
+  | select(.platform == \"linux\" and .arch == \"x64\" and .platform_version == \$os) | .download_url][0] // empty" manifest.json)
+[[ -n "$url" ]] || { echo "no Python 3.13 build for OS version $os_version"; exit 1; }
+get python.tar.gz "$url" || { echo "download of $url failed"; exit 1; }
+mkdir build tools
+tar --extract --gzip --file python.tar.gz --directory build
+cd build
+export RUNNER_TOOL_CACHE="$d/tools" AGENT_TOOLSDIRECTORY="$d/tools"
+LD_LIBRARY_PATH="$PWD/lib" bash ./setup.sh > ../setup.log 2>&1 || { tail -n 5 ../setup.log; exit 1; }
+root=$(echo "$d"/tools/Python/3.13.*/x64)
+export LD_LIBRARY_PATH="$root/lib"
+"$root/bin/python3" -c "import bz2, ctypes, lzma, readline, sqlite3, ssl, zlib"
+"$root/bin/python3" -m pip --version
+'
+if ! out=$(timeout 100 sudo -u runner -H bash -c "$python_check" 2>&1); then
+  reasons+="- setup-python's Python 3.13 build didn't run: ${out:-timed out after 100 s}\n"
+fi
+
+# Browser sandboxes need this; Ubuntu blocks it by default.
+if ! out=$(as_runner 'unshare --user --map-root-user true'); then
+  reasons+="- Unprivileged user namespaces are blocked: ${out}\n"
 fi
 
 if [[ -n "$reasons" ]]; then

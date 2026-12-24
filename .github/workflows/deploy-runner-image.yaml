@@ -185,7 +185,7 @@ jobs:
           VM: ${{ steps.create-vm.outputs.instance_name }}
         run: |
           set -euo pipefail
-          deadline=$(( $(date +%s) + 300 )) # 5 minutes
+          deadline=$(( $(date +%s) + 480 )) # 8 minutes
           while [[ $(date +%s) -lt $deadline ]]; do
             out=$(gcloud compute instances get-serial-port-output "$VM" --zone "$ZONE" || true)
             if grep -q "SMOKE_OK" <<< "$out"; then
@@ -201,7 +201,7 @@ jobs:
             fi
             sleep 5
           done
-          echo "::error::Runner binary readiness: TIMEOUT (no marker on serial console within 5 min)"
+          echo "::error::Runner binary readiness: TIMEOUT (no marker on serial console within 8 min)"
           exit 1
 
       - name: Verify Cloud Ops Agent log delivery
