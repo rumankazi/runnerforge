@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.16.0](https://github.com/rumankazi/runnerforge/compare/web-v1.15.0...web-v1.16.0) (2026-12-24)
+
+
+### Features
+
+* **deps:** update web deps (minor) ([#444](https://github.com/rumankazi/runnerforge/issues/444)) ([cf8c060](https://github.com/rumankazi/runnerforge/commit/cf8c0602a73eecd14cccaf1fc66e9e4f8e520c8c))
+
+
+### Bug Fixes
+
+* **orchestrator:** start a new VM for unlimited installations' jobs left without one ([#447](https://github.com/rumankazi/runnerforge/issues/447)) ([168ab9e](https://github.com/rumankazi/runnerforge/commit/168ab9e8908a4a3d8c3c679162fcfa45d6e0a9d9))
+
 ## [1.15.0](https://github.com/rumankazi/runnerforge/compare/web-v1.14.0...web-v1.15.0) (2026-12-23)
 
 
