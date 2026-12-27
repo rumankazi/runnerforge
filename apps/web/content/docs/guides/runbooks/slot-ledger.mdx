@@ -1,0 +1,132 @@
+---
+title: Slot ledger
+description: 'Runbook for the slot ledger alerts: a queued job rejected because no slot could be checked, the ledger not answering, and VMs running without a slot.'
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+The slot ledger records which runner VMs hold a slot, in the `capacity` collection of the Firestore database
+`runnerforge`. It is what makes `max_concurrent_vms` and the pool caps hard limits
+([ADR-020](/docs/design/decisions#hosted-isolation-a-pool-project-for-tenant-vms)).
+
+## Symptom
+
+Email from "RunnerForge Alerts", severity WARNING. Each closes by itself, up to about an hour after
+the last event.
+
+| Alert | Fires when |
+|---|---|
+| **Queued job rejected: slot ledger unavailable (15m)** | Any `Queued webhook outcome` with `outcome: rejected` and `reason: slots_unavailable`. |
+| **Slot ledger not answering (15m)** | At least 3 `Slot decision` lines with `outcome: unavailable`, or at least 2 `Slot repair failed`, in 15 minutes. |
+| **VMs running without a slot (20m)** | At least 3 `Slot repair` lines with `adopted` above 0 in 20 minutes. The repair runs every 5 minutes. |
+
+## Impact
+
+- **Job rejected:** neither the ledger nor the job store answered, so no record is known to say the job waits. It is
+  usually lost: GitHub doesn't redeliver the webhook. (If the record landed late after all, the reconciler starts it.)
+- **Ledger not answering:** tenants' jobs are deferred (`slots_unavailable`), and the reconciler starts them once the
+  ledger answers. While repairs fail, slots of VMs that ended without a `completed` webhook stay taken, and the
+  reconciler starts only the owner's waiting jobs. The allow-listed owner's jobs run without a slot, as long as the
+  pool caps (`MAX_TOTAL_VMS`, `MAX_TOTAL_VCPUS`) are off; with them on, they wait too.
+- **VMs without a slot:** limits can be exceeded, because a VM counts only from the next repair on. No job is lost.
+
+## Diagnose
+
+All commands are read-only.
+
+**1. See what fails and why.**
+
+```bash
+gcloud logging read '
+  resource.type="cloud_run_revision"
+  resource.labels.service_name="runnerforge-orchestrator"
+  (
+    (jsonPayload.message="Slot decision" jsonPayload.outcome=("unavailable" OR "skipped"))
+    OR jsonPayload.message=("Slot repair failed" OR "Slot release failed")
+    OR (jsonPayload.message="Slot repair" jsonPayload.adopted>0)
+  )
+' --project=runnerforge --freshness=1h --limit=100 \
+  --format='table(timestamp, jsonPayload.message, jsonPayload.outcome, jsonPayload.source, jsonPayload.error_class, jsonPayload.adopted, jsonPayload.installation_id, resource.labels.revision_name, jsonPayload.app_version)'
+```
+
+| What you see | Likely cause |
+|---|---|
+| `unavailable` with `TimeoutError`, `Aborted` or `ValueError` (the client's error after 5 aborted commits), many within a few seconds, mostly one `installation_id`, and repairs succeed | A burst of jobs contending for the same documents, not an outage. The jobs wait for the reconciler. |
+| `TimeoutError`, `RetryError`, `DeadlineExceeded` or `ServiceUnavailable`, spread over time, and failing repairs or `Job store write failed` too | Firestore is slow or unavailable. Check the [Google Cloud status page](https://status.cloud.google.com/) for Firestore in `europe-west4`. |
+| `PermissionDenied` on every line | The orchestrator's `roles/datastore.user` binding or its condition changed (`firestore.tf`), or `FIRESTORE_DATABASE` doesn't name `runnerforge`. |
+| `NewerLedger` | A newer version wrote the ledger in a format this revision doesn't know, and it leaves the ledger alone. Usually a rollback, or a release still splitting traffic. |
+| `adopted` above 0 with `unavailable` or `skipped` lines | The owner's jobs started without a slot while the ledger failed. Fix the ledger; this alert then clears. |
+| `adopted` above 0 run after run, and no failures | A revision older than 0.30.0 has traffic, and makes VMs without asking the ledger. Check step 2. |
+| `rejected` jobs, but no `unavailable` or `skipped` line | A pool cap is set and the instance has no ledger, because the Firestore client wasn't created at startup (`job store init skipped`). |
+
+**2. Check which revisions serve traffic, and their versions.** Only 0.32.0 and later enforce slots.
+
+```bash
+gcloud run services describe runnerforge-orchestrator --region europe-west4 --project runnerforge \
+  --format='yaml(status.traffic)'
+```
+
+```bash
+gcloud logging read '
+  resource.type="cloud_run_revision"
+  resource.labels.service_name="runnerforge-orchestrator"
+  jsonPayload.message="Reconcile completed"
+' --project=runnerforge --freshness=1d --limit=20 \
+  --format='table(timestamp, resource.labels.revision_name, jsonPayload.app_version)'
+```
+
+<Callout type="warn" title="A rollback to 0.30.0–0.31.1 raises no alert">
+  Those versions take slots but don't enforce limits, so their VMs aren't "without a slot". After any rollback, check
+  the version here.
+</Callout>
+
+**3. Compare the slots held with the VMs there are.** On the dashboard, Slot ledger, "Slots held vs runner VMs listed".
+Slots stay up to a few minutes after their VM ends. To see the VMs:
+
+```bash
+gcloud compute instances list --project=runnerforge --filter='labels.runner=runnerforge' \
+  --format='table(name, status, creationTimestamp, labels.installation_id)'
+```
+
+**4. List the jobs that waited or were lost.** `rejected` ones must be re-run by hand.
+
+```bash
+gcloud logging read '
+  resource.type="cloud_run_revision"
+  resource.labels.service_name="runnerforge-orchestrator"
+  jsonPayload.message="Queued webhook outcome"
+  jsonPayload.reason="slots_unavailable"
+' --project=runnerforge --freshness=1d --limit=100 \
+  --format='table(timestamp, jsonPayload.outcome, jsonPayload.installation_id, jsonPayload.repo, jsonPayload.run_id, jsonPayload.job_id)'
+```
+
+## Mitigate
+
+<Callout type="warn" title="Mutations">
+  Redelivering creates VMs. A rollback or a Terraform change touches production.
+</Callout>
+
+- **Lost jobs:** once the ledger answers again, redeliver the `queued` delivery from the GitHub App settings,
+  Advanced, Recent Deliveries, or ask the tenant to re-run the job. Skip the ones no longer queued on GitHub.
+- **A burst:** nothing to change. The reconciler starts the waiting jobs as slots free, every 5 minutes.
+- **Firestore incident:** nothing to change. Decisions and repairs recover when Firestore does.
+- **IAM or env change:** restore it through Terraform (`firestore.tf`, `cloud_run.tf`). An env fix takes effect with
+  the next orchestrator deploy.
+- **`NewerLedger`:** go back to the newer version. The older one can't use the ledger.
+- **An old revision with traffic:** move all traffic to a revision that enforces slots.
+- **Regression after a release:** roll back with the `rollback` mode of `deploy-orchestrator.yaml` (approval-gated),
+  but once any installation but the owner's is approved, never below 0.32.0: older revisions don't enforce slots.
+
+Don't edit the `capacity` documents by hand: the next repair rebuilds the holders from the VM listing.
+
+## Verify
+
+- `Slot repair` lines every 5 minutes, with `adopted` 0 and `holders` close to the number of runner VMs.
+- New jobs log `Slot decision` with `outcome: granted`, and the alert closes, up to about an hour after the last event.
+- No `Slot repair` and no `Slot repair failed` lines at all means the reconciler isn't running, which these alerts don't
+  cover: check `POST /reconcile` in the logs and the Cloud Scheduler job `runnerforge-reconcile`.
+
+## Escalate
+
+If it continues with Firestore healthy and IAM, env and traffic unchanged, open a GitHub issue with the
+`error_class`, `source` and revision values from step 1.

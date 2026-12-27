@@ -520,8 +520,9 @@ resource "google_logging_metric" "reconcile_run_count" {
   }
 }
 
-# Per-run count of VMs the capacity pass started for jobs waiting under an
-# installation's limit (ADR-019). Always 0 with ADMISSION=allowlist.
+# Per-run count of VMs the capacity pass started: for deferred jobs, and for
+# jobs whose VM another job took or GCE never made (ADR-019). Always 0 with
+# ADMISSION=allowlist.
 resource "google_logging_metric" "reconcile_started_count" {
   name   = "reconcile_started_count"
   filter = <<-EOT
@@ -610,11 +611,12 @@ resource "google_logging_metric" "queued_outcome_count" {
   }
 }
 
-# Queued jobs the tenant registry turned away (ADR-019), by outcome and
-# reason: `rejected` (not_registered, pending, suspended, github_inactive,
-# limit_size, registry_unavailable) and `deferred` (limit_concurrency).
-# A separate metric, because adding a label to queued_outcome_count would
-# replace it. registry_unavailable is the alert; the rest are the dashboard's.
+# Queued jobs that got no VM when their webhook came, by outcome and reason:
+# `rejected` (not_registered, pending, suspended, github_inactive, limit_size,
+# registry_unavailable, slots_unavailable) and `deferred` (limit_concurrency,
+# pool_full, slots_unavailable). A separate metric, because adding a label to
+# queued_outcome_count would replace it. `rejected` with registry_unavailable
+# or slots_unavailable is a lost job, and alerts; the rest are the dashboard's.
 resource "google_logging_metric" "queued_rejection_count" {
   name   = "queued_rejection_count"
   filter = <<-EOT
@@ -760,9 +762,10 @@ resource "google_logging_metric" "vm_preemption_count" {
 # Job store writes (ADR-018) that failed: webhook writes, plus the
 # reconciler's patch and completed/in_progress facts (its reads log "Job store
 # read failed" and aren't counted). `vm` and `preempted` facts are excluded
-# below from every caller, the reconciler's retried verdicts included. Writes
-# fail open, so a failure never blocks a job; a sustained run of them means
-# job records are going missing. Background-task writes (the VM watcher's `vm`, the
+# below from every caller, the reconciler's retried verdicts included. A
+# failed write alone never blocks a job (without a slot, the job waits or is
+# rejected: slot_decision_count, queued_rejection_count); a sustained run of
+# them means job records are going missing. Background-task writes (the VM watcher's `vm`, the
 # cross-check's `preempted`) are excluded on purpose: they run after the
 # response with CPU throttled (cpu_idle), so their 2 s timeout can fire late
 # even when the write landed (seen 2026-10-30), and they'd make this noisy.
@@ -846,6 +849,157 @@ resource "google_logging_metric" "serial_logging_outcome_count" {
   }
 }
 
+# ---------------------------------------------------------------------------
+# Slot ledger (ADR-020 step 5): which runner VMs hold a slot, in Firestore
+# ---------------------------------------------------------------------------
+
+# One per slot decision, from the webhook and from the reconciler's starts
+# (`source`). `unavailable` means the ledger gave no answer in time: a
+# tenant's job is deferred, and the allow-listed owner's runs
+# without a slot. Labels are set now because adding one later recreates the
+# metric. No installation label: the log line has it.
+resource "google_logging_metric" "slot_decision_count" {
+  name   = "slot_decision_count"
+  filter = <<-EOT
+    ${local.log_metric_resource_filter}
+    jsonPayload.message="Slot decision"
+  EOT
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+    labels {
+      key        = "outcome"
+      value_type = "STRING"
+    }
+    labels {
+      key        = "source"
+      value_type = "STRING"
+    }
+    labels {
+      key        = "error_class"
+      value_type = "STRING"
+    }
+  }
+
+  label_extractors = {
+    "outcome"     = "EXTRACT(jsonPayload.outcome)"
+    "source"      = "EXTRACT(jsonPayload.source)"
+    "error_class" = "EXTRACT(jsonPayload.error_class)"
+  }
+}
+
+# How long a slot decision took. The webhook allows it 1 to 3 s (GitHub gives
+# up on the whole request after 10 s), a reconciler start 3 s; past that it
+# is `unavailable`. `skipped` decisions never asked and carry no duration.
+resource "google_logging_metric" "slot_decision_duration_ms" {
+  name   = "slot_decision_duration_ms"
+  filter = <<-EOT
+    ${local.log_metric_resource_filter}
+    jsonPayload.message="Slot decision"
+    jsonPayload.duration_ms>=0
+  EOT
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "DISTRIBUTION"
+    unit        = "ms"
+    labels {
+      key        = "outcome"
+      value_type = "STRING"
+    }
+    labels {
+      key        = "source"
+      value_type = "STRING"
+    }
+  }
+
+  value_extractor = "EXTRACT(jsonPayload.duration_ms)"
+
+  label_extractors = {
+    "outcome" = "EXTRACT(jsonPayload.outcome)"
+    "source"  = "EXTRACT(jsonPayload.source)"
+  }
+
+  bucket_options {
+    exponential_buckets {
+      num_finite_buckets = 18
+      growth_factor      = 1.5
+      scale              = 10.0
+    }
+  }
+}
+
+# VMs holding a slot after each reconciler run's repair, every 5 minutes.
+# Should follow runner_vm_count: a lasting gap means the ledger is wrong.
+resource "google_logging_metric" "slot_holders" {
+  name   = "slot_holders"
+  filter = <<-EOT
+    ${local.log_metric_resource_filter}
+    jsonPayload.message="Slot repair"
+  EOT
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "DISTRIBUTION"
+    unit        = "1"
+  }
+
+  value_extractor = "EXTRACT(jsonPayload.holders)"
+
+  bucket_options {
+    exponential_buckets {
+      num_finite_buckets = 12
+      growth_factor      = 2.0
+      scale              = 1.0
+    }
+  }
+}
+
+# Repairs that found at least one VM nobody held and gave it a slot. One now
+# and then is a job that started while the ledger was down; run after run
+# means VMs are being made around the ledger.
+resource "google_logging_metric" "slot_adoption_run_count" {
+  name   = "slot_adoption_run_count"
+  filter = <<-EOT
+    ${local.log_metric_resource_filter}
+    jsonPayload.message="Slot repair"
+    jsonPayload.adopted>0
+  EOT
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+# Repairs that failed. Slots of VMs that ended without a completed webhook
+# aren't freed until one succeeds (or they expire), and that run starts only
+# the allow-listed owner's waiting jobs.
+resource "google_logging_metric" "slot_repair_failure_count" {
+  name   = "slot_repair_failure_count"
+  filter = <<-EOT
+    ${local.log_metric_resource_filter}
+    jsonPayload.message="Slot repair failed"
+  EOT
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+    labels {
+      key        = "error_class"
+      value_type = "STRING"
+    }
+  }
+
+  label_extractors = {
+    "error_class" = "EXTRACT(jsonPayload.error_class)"
+  }
+}
+
 # Cloud Monitoring SLOs and alert policies that reference a log-based metric
 # validate the metric exists at create time, but log-based metrics take up
 # to ~10 minutes to become queryable after creation. On a fresh apply, that
@@ -883,6 +1037,9 @@ resource "time_sleep" "wait_for_log_metrics" {
       google_logging_metric.reconcile_stuck_count.name,
       google_logging_metric.reconcile_error_count.name,
       google_logging_metric.serial_logging_outcome_count.name,
+      google_logging_metric.slot_decision_count.name,
+      google_logging_metric.slot_adoption_run_count.name,
+      google_logging_metric.slot_repair_failure_count.name,
     ])
   }
 
