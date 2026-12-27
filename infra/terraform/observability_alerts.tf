@@ -279,9 +279,11 @@ resource "google_monitoring_alert_policy" "policy_reject_storm" {
   depends_on            = [time_sleep.wait_for_log_metrics]
 }
 
-# Job store writes failing (webhooks and reconciler). Writes fail open, so jobs keep
-# running; what's lost is their records (the dashboard and the reconciler
-# depend on them). An outage fails every webhook-path write, and jobs arrive
+# Job store writes failing (webhooks and reconciler). A failed write alone
+# doesn't stop a job; its record is lost (the dashboard and the reconciler
+# depend on it). But the slot ledger is in the same Firestore, so in an
+# outage tenants' jobs wait too, or are lost if no write lands
+# (slots_unavailable_rejected and slot_ledger_failing, below). An outage fails every webhook-path write, and jobs arrive
 # in bursts (3+ per push for test-jobs alone), so an outage passes 3 in 15
 # minutes quickly, while a one-off timeout is 1. A lone long job during an
 # outage (2 writes in the window) won't fire; the reconciler covers it.
@@ -307,7 +309,7 @@ resource "google_monitoring_alert_policy" "job_store_write_failures" {
   }
 
   documentation {
-    content   = "Job store writes on the webhook path are failing; jobs still run, but their records are missing. Runbook: https://github.com/rumankazi/runnerforge/blob/main/apps/web/content/docs/guides/runbooks/job-store-writes.mdx"
+    content   = "Job store writes (webhooks and reconciler) are failing: job records go missing, and tenants' jobs may wait or be lost. Runbook: https://github.com/rumankazi/runnerforge/blob/main/apps/web/content/docs/guides/runbooks/job-store-writes.mdx"
     mime_type = "text/markdown"
   }
 
@@ -431,6 +433,147 @@ resource "google_monitoring_alert_policy" "serial_logging_not_off" {
 
   documentation {
     content   = "A running job's VM kept sending serial output to Cloud Logging after its job started. Runbook: https://github.com/rumankazi/runnerforge/blob/main/apps/web/content/docs/guides/runbooks/serial-logging.mdx"
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [google_monitoring_notification_channel.email.name]
+  depends_on            = [time_sleep.wait_for_log_metrics]
+}
+
+# A queued job rejected because neither the slot ledger nor the job store
+# answered (ADR-020 step 5). As far as we know no record says it waits, so
+# nothing starts it, and GitHub never redelivers: a lost job, like
+# registry_unavailable above. Any in 15 minutes alerts. The allow-listed
+# owner's jobs run without a slot instead while the pool caps are off.
+resource "google_monitoring_alert_policy" "slots_unavailable_rejected" {
+  display_name = "Queued job rejected: slot ledger unavailable (15m)"
+  combiner     = "OR"
+  severity     = "WARNING"
+
+  conditions {
+    display_name = "Rejections with reason slots_unavailable"
+    condition_threshold {
+      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.queued_rejection_count.name}\" resource.type=\"cloud_run_revision\" metric.label.outcome=\"rejected\" metric.label.reason=\"slots_unavailable\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+    }
+  }
+
+  # A sparse counter: close the incident once it stops.
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "A queued job was rejected because neither the slot ledger nor the job store answered; it most likely won't start. Runbook: https://github.com/rumankazi/runnerforge/blob/main/apps/web/content/docs/guides/runbooks/slot-ledger.mdx"
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [google_monitoring_notification_channel.email.name]
+  depends_on            = [time_sleep.wait_for_log_metrics]
+}
+
+# The slot ledger isn't answering (ADR-020 step 5). Jobs aren't lost by it:
+# tenants' wait for the reconciler, and the allow-listed owner's run without
+# a slot while the pool caps are off. Two ways it shows: slot
+# decisions with no answer (an outage, or a burst contending for the same
+# documents; one or two are a slow call), and repairs that fail, which leave
+# the slots of VMs that ended without a completed webhook taken. Repairs run every 5 minutes, so 2 of the 3 in the
+# window. The first threshold is a guess until a 50-job burst has been
+# measured in production.
+resource "google_monitoring_alert_policy" "slot_ledger_failing" {
+  display_name = "Slot ledger not answering (15m)"
+  combiner     = "OR"
+  severity     = "WARNING"
+
+  conditions {
+    display_name = ">= 3 slot decisions without an answer"
+    condition_threshold {
+      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.slot_decision_count.name}\" resource.type=\"cloud_run_revision\" metric.label.outcome=\"unavailable\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 2
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+    }
+  }
+
+  conditions {
+    display_name = ">= 2 failed slot repairs"
+    condition_threshold {
+      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.slot_repair_failure_count.name}\" resource.type=\"cloud_run_revision\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 1
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+    }
+  }
+
+  # A sparse counter: close the incident once it stops.
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "The slot ledger is failing: tenants' jobs wait, and slots of ended VMs may stay taken. Runbook: https://github.com/rumankazi/runnerforge/blob/main/apps/web/content/docs/guides/runbooks/slot-ledger.mdx"
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [google_monitoring_notification_channel.email.name]
+  depends_on            = [time_sleep.wait_for_log_metrics]
+}
+
+# VMs made around the slot ledger (ADR-020 step 5): repairs keep finding VMs
+# nobody holds a slot for, so limits can be exceeded. One run is a job started
+# while the ledger was down, and its VM is held from then on. At least 3 runs
+# in 20 minutes means new ones keep coming: the allow-listed owner's jobs
+# starting while slot decisions fail but repairs work, or a revision older than
+# 0.30.0 taking traffic. NOT a rollback to 0.30.0-0.31.1: those take slots
+# without enforcing limits, so their VMs are held and nothing alerts.
+resource "google_monitoring_alert_policy" "slot_vms_unheld" {
+  display_name = "VMs running without a slot (20m)"
+  combiner     = "OR"
+  severity     = "WARNING"
+
+  conditions {
+    display_name = ">= 3 repairs that adopted a VM"
+    condition_threshold {
+      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.slot_adoption_run_count.name}\" resource.type=\"cloud_run_revision\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 2
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "1200s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+    }
+  }
+
+  # A sparse counter: close the incident once it stops.
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "The reconciler keeps finding runner VMs that hold no slot, so limits may be exceeded. Runbook: https://github.com/rumankazi/runnerforge/blob/main/apps/web/content/docs/guides/runbooks/slot-ledger.mdx"
     mime_type = "text/markdown"
   }
 

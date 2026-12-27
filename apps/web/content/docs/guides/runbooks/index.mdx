@@ -40,7 +40,7 @@ display name; each runbook's Symptom section quotes it. For how the alerts are d
   />
   <Card
     title="Job store write failures"
-    description="WARNING. Job record writes failing (webhooks and reconciler); jobs still run."
+    description="WARNING. Job record writes failing (webhooks and reconciler); tenants' jobs may wait."
     href="/docs/guides/runbooks/job-store-writes"
   />
   <Card
@@ -52,6 +52,11 @@ display name; each runbook's Symptom section quotes it. For how the alerts are d
     title="Serial logging not turned off"
     description="WARNING. A running job's VM still sending its serial output to Cloud Logging."
     href="/docs/guides/runbooks/serial-logging"
+  />
+  <Card
+    title="Slot ledger"
+    description="WARNING. The ledger behind the VM limits isn't answering, a job was lost to it, or VMs run without a slot."
+    href="/docs/guides/runbooks/slot-ledger"
   />
   <Card
     title="Pool log volume"

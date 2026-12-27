@@ -1195,6 +1195,227 @@
         },
         "width": 48,
         "yPos": 224
+      },
+      {
+        "height": 4,
+        "widget": {
+          "sectionHeader": {
+            "dividerBelow": true,
+            "subtitle": "Which runner VMs hold a slot, and the limits they count against (ADR-020)"
+          },
+          "title": "Slot ledger"
+        },
+        "width": 48,
+        "yPos": 240
+      },
+      {
+        "height": 16,
+        "widget": {
+          "title": "Slot decisions by outcome",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "perSeriesAligner": "ALIGN_DELTA",
+                      "groupByFields": [
+                        "metric.label.\"outcome\""
+                      ]
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_decision_count\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "${metric.labels.outcome}"
+              }
+            ],
+            "yAxis": {
+              "label": "decisions",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 24,
+        "yPos": 244
+      },
+      {
+        "height": 16,
+        "widget": {
+          "title": "Slot decision time p50/p95",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_PERCENTILE_50",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_decision_duration_ms\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "p50"
+              },
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_PERCENTILE_95",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_decision_duration_ms\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "p95"
+              }
+            ],
+            "yAxis": {
+              "label": "ms",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 24,
+        "xPos": 24,
+        "yPos": 244
+      },
+      {
+        "height": 16,
+        "widget": {
+          "title": "Slots held vs runner VMs listed",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_MEAN",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_holders\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "slots held"
+              },
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_MEAN",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/runner_vm_count\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "VMs listed"
+              }
+            ],
+            "yAxis": {
+              "label": "VMs",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 24,
+        "yPos": 260
+      },
+      {
+        "height": 16,
+        "widget": {
+          "title": "Slot ledger problems",
+          "xyChart": {
+            "chartOptions": {
+              "mode": "COLOR"
+            },
+            "dataSets": [
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_decision_count\" resource.type=\"cloud_run_revision\" metric.label.outcome=\"unavailable\""
+                  }
+                },
+                "legendTemplate": "no answer"
+              },
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_repair_failure_count\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "repair failed"
+              },
+              {
+                "minAlignmentPeriod": "300s",
+                "plotType": "STACKED_BAR",
+                "targetAxis": "Y1",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "perSeriesAligner": "ALIGN_DELTA"
+                    },
+                    "filter": "metric.type=\"logging.googleapis.com/user/slot_adoption_run_count\" resource.type=\"cloud_run_revision\""
+                  }
+                },
+                "legendTemplate": "repairs that adopted a VM"
+              }
+            ],
+            "yAxis": {
+              "label": "events",
+              "scale": "LINEAR"
+            }
+          }
+        },
+        "width": 24,
+        "xPos": 24,
+        "yPos": 260
       }
     ]
   }

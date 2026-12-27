@@ -225,7 +225,7 @@ Structured JSON logs only (`logger.py`). Every metric is a log-based metric. All
 | `Webhook event received` | `webhook_event_count` |
 | `Sweep completed` | `sweep_checked_count`, `sweep_deleted_count`, `sweep_error_count` |
 
-The full surface (26 log-based metrics, 2 SLOs, 11 alert policies, the dashboard) is Terraform-managed in `infra/terraform/observability_*.tf`.
+The full surface (31 log-based metrics, 2 SLOs, 14 alert policies, the dashboard) is Terraform-managed in `infra/terraform/observability_*.tf`.
 
 ### Consequences
 
@@ -1033,7 +1033,9 @@ An owner `suspend` stops new VMs only; VMs already running end with their job, o
   - **A job bigger than the whole vCPU cap is rejected** (`limit_size`): it would never fit, and would block the queue.
   - **A webhook's Firestore time is bounded.** The slot gets at most 3 s, down to 1 s if the registry and the record already used up the request's 5 s. The deferral written on its own when the ledger fails always keeps its 2 s. A transaction past its bound rolls back instead of committing after the webhook has answered, unless its commit was already on its way. Such a late slot has no VM behind it: it counts against the limit until the next repair after 3 minutes drops it, or its own job's start takes it over. A late reconciler claim also uses up one of the job's 2 starts. Neither can go over a limit. An undo was left out: a VM may be running on that slot by then (the owner's, or a redelivery's).
   - **Rollout:** approve no installation but the owner's until every serving revision enforces slots, and never roll back below that afterwards: an older revision only counts VMs. Set the caps only then, too: it ignores them.
-  - **Still to come in step 5:** rejecting public repositories, and metrics and alerts for the ledger. Until those alerts exist, a `rejected` job with `slots_unavailable` shows only in the logs ([runbook](/docs/guides/runbooks/job-store-writes)), so they come before the first approval.
+  - **Still to come in step 5:** rejecting public repositories.
+
+  **2026-12-27**: step 5, metrics and alerts for the slot ledger, needed before the first approval. Three alerts, one [runbook](/docs/guides/runbooks/slot-ledger): a job rejected because neither the ledger nor the job store answered (any), the ledger not answering (3 decisions or 2 repairs in 15 minutes), and VMs that keep appearing without a slot (3 repairs in 20 minutes). The threshold of 3 decisions is provisional until the 50-job burst is measured.
 </Callout>
 
 Phase 4.3. Required before any stranger's job runs, that is before the App (3851412) goes public.

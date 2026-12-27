@@ -24,6 +24,7 @@ off. Everyone else's need a slot from the ledger in the same Firestore
 ([ADR-020](/docs/design/decisions#hosted-isolation-a-pool-project-for-tenant-vms)): while it can't answer, they are deferred
 (`slots_unavailable`) and the reconciler starts them once Firestore recovers. A job none of whose
 writes is known to have landed is **rejected**, and usually lost: list those with step 4, and re-run the ones still queued.
+The [slot ledger alerts](/docs/guides/runbooks/slot-ledger) usually fire with this one then.
 
 VMs are still deleted when their jobs end. Records in the database `runnerforge` have gaps: every store call is
 bounded at 2 s, and a webhook whose write failed carries on without it

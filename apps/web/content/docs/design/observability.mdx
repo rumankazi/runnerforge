@@ -77,10 +77,10 @@ The lines operators filter on. Fields marked with a metric feed that log-based m
 | `Limit rejected` | WARNING | `handlers.py` | `reason` (`limit_size`), `machine_type`, `max_size` (empty for an installation without limits: over the pool's vCPU cap) | |
 | `Job deferred` | INFO | `handlers.py` | `reason` (`limit_concurrency`, `pool_full`, `slots_unavailable`), `active_vms` (`limit_concurrency` only: the slots the installation holds). The reconciler's capacity pass starts it later | |
 | `Deferral not recorded, rejecting` | WARNING | `handlers.py` | (neither the slot ledger nor the job store answered: the job is lost and must be re-run) | |
-| `Slot decision` | INFO / WARNING | `slots.py`, `handlers.py` | `outcome` (`granted`, `held`, `installation_full`, `pool_full`, `moved_on` (the job started, ended, or was started by the reconciler meanwhile: nothing written), `unavailable` as WARNING, or `skipped` with `reason` `store_unavailable` when the job store just failed for one of the owner's requests; nothing is logged with `JOB_STORE=none`, or for the owner's starts without a slot), `source` (`webhook`, `reconcile`), `installation_id`, `vm_name`, `vcpus`, `holders` and `vcpus_held` (the pool's, released VMs in their 2-minute hold included), `installation_holders` (limited installations only), `duration_ms`, `error_class` | |
+| `Slot decision` | INFO / WARNING | `slots.py`, `handlers.py` | `outcome` (`granted`, `held`, `installation_full`, `pool_full`, `moved_on` (the job started, ended, or was started by the reconciler meanwhile: nothing written), `unavailable` as WARNING, or `skipped` with `reason` `store_unavailable` when the job store just failed for one of the owner's requests; nothing is logged with `JOB_STORE=none`, or for the owner's starts without a slot), `source` (`webhook`, `reconcile`), `installation_id`, `vm_name`, `vcpus`, `holders` and `vcpus_held` (the pool's, released VMs in their 2-minute hold included), `installation_holders` (limited installations only), `duration_ms`, `error_class` | `slot_decision_count`, `slot_decision_duration_ms` |
 | `Slot release failed` | WARNING | `slots.py` | `vm_name`, `installation_id`, `error_class` (the next repair releases it) | |
-| `Slot repair` | INFO | `slots.py` | `holders` (compare with `runnerforge_vm_count`), `counted_vms`, `vcpus_held`, `dropped`, `adopted` (VMs nobody held: made by an older revision, or their acquire failed), `installations_changed`, `duration_ms` | |
-| `Slot repair failed` | WARNING | `slots.py` | `error_class` (holders stay stale until the next run, and the capacity pass starts only the owner's jobs) | |
+| `Slot repair` | INFO | `slots.py` | `holders` (compare with `runnerforge_vm_count`), `counted_vms`, `vcpus_held`, `dropped`, `adopted` (VMs nobody held: made by an older revision, or their acquire failed), `installations_changed`, `duration_ms` | `slot_holders`, `slot_adoption_run_count` (runs with `adopted` above 0) |
+| `Slot repair failed` | WARNING | `slots.py` | `error_class` (holders stay stale until the next run, and the capacity pass starts only the owner's jobs) | `slot_repair_failure_count` |
 | `Slot waiters sync failed` | WARNING | `slots.py` | `error_class` (pool caps on only: waiting jobs may lose their place in the queue) | |
 | `Machine policy rejected` | WARNING | `handlers.py` | `reason`, `offending_tokens` | `machine_policy_reject_count` |
 | `Submitted VM creation` | INFO | `compute_client.py` | `vm_name`, `operation_id`, `machine_type`, `spot`, `image_version` | `vm_creation_count` |
@@ -190,7 +190,7 @@ If the VM is missing or its labels are malformed, `webhook.handle_in_progress` s
 
 ## Log-based metrics
 
-All 26 are in `observability_metrics.tf`. All but one scope to `resource.type="cloud_run_revision"` and
+All 31 are in `observability_metrics.tf`. All but one scope to `resource.type="cloud_run_revision"` and
 `service_name="runnerforge-orchestrator"`.
 
 | Metric | Kind | Source | Labels |
@@ -216,6 +216,11 @@ All 26 are in `observability_metrics.tf`. All but one scope to `resource.type="c
 | `vm_preemption_count` | counter | GCE audit log `compute.instances.preempted` on `instances/runnerforge-*` | `zone` |
 | `job_store_write_failure_count` | counter | `Job store write failed`, except the background `record_fact:vm` and `record_fact:preempted` | `operation`, `error_class` |
 | `serial_logging_outcome_count` | counter | `Serial logging outcome` | `outcome`, `trigger`, `reason`, `project_id`, `error_class` |
+| `slot_decision_count` | counter | `Slot decision` | `outcome`, `source`, `error_class` |
+| `slot_decision_duration_ms` | distribution (ms) | `Slot decision` with a `duration_ms` (all but `skipped`) | `outcome`, `source` |
+| `slot_holders` | distribution | `Slot repair` (`holders`); one point per reconciler run | |
+| `slot_adoption_run_count` | counter | `Slot repair` with `adopted` above 0: runs that found a VM without a slot | |
+| `slot_repair_failure_count` | counter | `Slot repair failed` | `error_class` |
 
 What the latency metrics measure (from `handlers.handle_in_progress`):
 
@@ -272,9 +277,9 @@ samples in that range can't be split exactly at 300 s.
 
 ## Alert policies
 
-Eleven policies in `observability_alerts.tf`, all sent to one email notification channel, "RunnerForge Alerts"
-(`observability_channels.tf`). Only the policy-rejection, job-store, registry-unavailable and serial-logging alerts
-have a `documentation` block linking their runbook; for the others, use the runbook column.
+Fourteen policies in `observability_alerts.tf`, all sent to one email notification channel, "RunnerForge Alerts"
+(`observability_channels.tf`). Only the policy-rejection, job-store, registry-unavailable, serial-logging and
+slot-ledger alerts have a `documentation` block linking their runbook; for the others, use the runbook column.
 
 | Policy (display name) | Fires when | Severity | Runbook |
 |---|---|---|---|
@@ -286,6 +291,9 @@ have a `documentation` block linking their runbook; for the others, use the runb
 | Job store write failures >= 3 (15m) | More than 2 `job_store_write_failure_count` in a 15-minute window: webhook writes, plus the reconciler's `patch`, `completed`/`in_progress` facts and `delete_by_installation` (the purge after an uninstall, retried each run until it succeeds). `record_fact:vm` and `record_fact:preempted` are excluded from every caller (the reconciler's stuck verdicts included; it retries those), and so are reconciler reads. | WARNING | [Job store write failures](/docs/guides/runbooks/job-store-writes) |
 | Queued job rejected: registry unavailable (15m) | Any `queued_rejection_count` with `outcome` `rejected` and `reason` `registry_unavailable` in a 15-minute window. Each is a job lost for good: no record, no redelivery, re-run by hand. Allow-listed installations never read the registry. Auto-closes after 30 min. | WARNING | [Registry unavailable](/docs/guides/runbooks/registry-unavailable) |
 | Serial logging not turned off (15m) | Any `serial_logging_outcome_count` with `outcome` `failed`, or with `trigger` `reconcile`, `reason` `busy` and `outcome` `submitted` (the reconciler found a running job's VM still logging), or at least 2 with `trigger` `reconcile`, `reason` `runner_busy` and `outcome` `submitted` (busy on GitHub with no recorded start; one alone can be a webhook still on its way), in a 15-minute window. `aged` doesn't count. Auto-closes after 30 min. | WARNING | [Serial logging](/docs/guides/runbooks/serial-logging) |
+| Queued job rejected: slot ledger unavailable (15m) | Any `queued_rejection_count` with `outcome` `rejected` and `reason` `slots_unavailable` in a 15-minute window: neither the slot ledger nor the job store answered, so the job is usually lost. Auto-closes after 30 min. | WARNING | [Slot ledger](/docs/guides/runbooks/slot-ledger) |
+| Slot ledger not answering (15m) | In a 15-minute window, at least 3 `slot_decision_count` with `outcome` `unavailable`, or at least 2 `slot_repair_failure_count`. Auto-closes after 30 min. | WARNING | [Slot ledger](/docs/guides/runbooks/slot-ledger) |
+| VMs running without a slot (20m) | At least 3 `slot_adoption_run_count` in a 20-minute window: the reconciler keeps finding VMs nobody holds a slot for. Auto-closes after 30 min. | WARNING | [Slot ledger](/docs/guides/runbooks/slot-ledger) |
 | Webhook rejections > 5/min (10m) | More than 50 `webhook_rejection_count` in a 10-minute window, held 10 min | WARNING | [Webhook rejections](/docs/guides/runbooks/webhook-rejections) |
 | Cold-start latency p95 > 30s (5m) | Cloud Run `container/startup_latencies` p95 > 30 000 ms, 5-minute alignment, held 5 min. Inactive when there's no data. | WARNING | [Cold-start latency](/docs/guides/runbooks/cold-start-latency) |
 | Cloud Run instance count > 40 (80% of max=50) | Cloud Run `container/instance_count` max > 40, 1-minute alignment, held 10 min | WARNING | [Instance saturation](/docs/guides/runbooks/instance-saturation) |
@@ -313,5 +321,6 @@ back to the JSON, then commit. Sections:
 | Webhook delivery latency | End-to-end time-to-runner p50/p95, GitHub delivery lag p50/p95 |
 | Reconciler | Runs per hour (expect 12), stuck / errors / started / orphans deleted per run, job store write failures by operation, queued webhook outcomes by outcome |
 | Admission | Queued rejections and deferrals by `outcome` and `reason` |
+| Slot ledger | Slot decisions by outcome, decision time p50/p95, slots held against runner VMs listed, ledger problems (no answer, failed repairs, repairs that adopted a VM) |
 
 For how the charts' aligners and reducers work, see [Cloud Monitoring charts](/docs/guides/cloud-monitoring-charts).
