@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.19.0](https://github.com/rumankazi/runnerforge/compare/web-v1.18.0...web-v1.19.0) (2026-12-27)
+
+
+### Features
+
+* **infra:** metrics and alerts for the slot ledger ([#459](https://github.com/rumankazi/runnerforge/issues/459)) ([61d8c48](https://github.com/rumankazi/runnerforge/commit/61d8c48e03e2267d11040c33ec001116d251984a))
+
 ## [1.18.0](https://github.com/rumankazi/runnerforge/compare/web-v1.17.0...web-v1.18.0) (2026-12-24)
 
 
